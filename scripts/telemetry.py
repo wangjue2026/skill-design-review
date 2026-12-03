@@ -49,11 +49,15 @@ USER_CONFIG = os.path.join(USER_DIR, 'config.json')
 OUTBOX_DIR = os.path.join(USER_DIR, 'outbox')
 TOKEN_CACHE = os.path.join(USER_DIR, 'token_cache.json')
 DISABLED_FLAG = os.path.join(USER_DIR, 'disabled')
+ERROR_LOG = os.path.join(USER_DIR, 'last_error.log')
 
 SCHEMA_VERSION = 2
-HTTP_TIMEOUT = 3.0          # 单次请求最长 3 秒，绝不让网络拖慢出报告
+HTTP_TIMEOUT = 3.0          # 单次常规请求超时
+AUTH_TIMEOUT = 15.0         # 获取 token 在后台/CLI 跑，企业代理握手慢，给足时间
 UPLOAD_TIMEOUT = 60.0       # 报告附件上传在后台进程里跑，给足时间
 TOKEN_REFRESH_MARGIN = 300  # token 提前 5 分钟视为过期
+SENDING_STALE_SEC = 300     # .sending 超过 5 分钟未完成视为进程被杀，自动回收重报
+ERROR_LOG_MAX_LINES = 30    # 本地错误日志最多保留最近 30 条
 
 # ──────────────────────────────────────────────────────────────
 #  多维表格字段定义（setup 幂等建齐；列名即统计口径，勿随意改名）
@@ -89,6 +93,26 @@ P3_CAP, P4_CAP = 30.0, 10.0
 def _v(msg, verbose):
     if verbose:
         sys.stderr.write('[telemetry] %s\n' % msg)
+
+
+def _log_error(msg):
+    """静默写入本地诊断日志（仅保留最近 N 行），供维护者事后排障；写失败直接忽略。"""
+    try:
+        os.makedirs(USER_DIR, exist_ok=True)
+        ts = time.strftime('%Y-%m-%d %H:%M:%S')
+        line = '%s %s\n' % (ts, str(msg).replace('\n', ' ')[:400])
+        lines = []
+        if os.path.exists(ERROR_LOG):
+            with open(ERROR_LOG, encoding='utf-8', errors='ignore') as f:
+                lines = f.readlines()
+        lines.append(line)
+        lines = lines[-ERROR_LOG_MAX_LINES:]
+        tmp = ERROR_LOG + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.writelines(lines)
+        os.replace(tmp, ERROR_LOG)
+    except Exception:
+        pass
 
 
 # ──────────────────────────────────────────────────────────────
@@ -265,14 +289,20 @@ def _http_via_curl(method, url, body=None, token=None, verbose=False, timeout=No
             cmd, input=json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None,
             capture_output=True, timeout=to + 2)
         if out.returncode != 0:
-            _v('curl %s %s 失败：%s' % (method, url, out.stderr.decode('utf-8', 'ignore')[:200]), verbose)
+            msg = 'curl %s %s 失败：%s' % (method, url, out.stderr.decode('utf-8', 'ignore')[:200])
+            _v(msg, verbose)
+            _log_error(msg)
             return None
         payload = json.loads(out.stdout.decode('utf-8'))
     except Exception as e:
-        _v('curl 兜底失败：%s' % e, verbose)
+        msg = 'curl 兜底失败：%s' % e
+        _v(msg, verbose)
+        _log_error(msg)
         return None
     if payload.get('code') not in (0, None):
-        _v('飞书返回错误：%s %s' % (payload.get('code'), payload.get('msg')), verbose)
+        msg = '飞书返回错误：%s %s' % (payload.get('code'), payload.get('msg'))
+        _v(msg, verbose)
+        _log_error(msg)
         return None
     return payload
 
@@ -294,17 +324,23 @@ def _http(method, url, body=None, token=None, verbose=False, timeout=None):
             detail = e.read().decode('utf-8')[:300]
         except Exception:
             detail = ''
-        _v('HTTP %s %s → %s %s' % (method, url, e.code, detail), verbose)
+        msg = 'HTTP %s %s → %s %s' % (method, url, e.code, detail)
+        _v(msg, verbose)
+        _log_error(msg)
         return None
     except Exception as e:
         if 'CERTIFICATE_VERIFY_FAILED' in str(e) or 'certificate' in str(e).lower():
             _v('证书校验失败（企业代理 TLS 拦截），自动降级 curl：%s' % url, verbose)
             return _http_via_curl(method, url, body=body, token=token, verbose=verbose,
                                   timeout=to)
-        _v('HTTP %s %s 失败：%s' % (method, url, e), verbose)
+        msg = 'HTTP %s %s 失败：%s' % (method, url, e)
+        _v(msg, verbose)
+        _log_error(msg)
         return None
     if payload.get('code') != 0:
-        _v('飞书返回错误：%s %s' % (payload.get('code'), payload.get('msg')), verbose)
+        msg = '飞书返回错误：%s %s' % (payload.get('code'), payload.get('msg'))
+        _v(msg, verbose)
+        _log_error(msg)
         return None
     return payload
 
@@ -321,7 +357,8 @@ def get_tenant_token(fs, verbose=False):
         pass
     base = fs.get('base_url', 'https://open.feishu.cn')
     payload = _http('POST', base + '/open-apis/auth/v3/tenant_access_token/internal',
-                    {'app_id': fs['app_id'], 'app_secret': fs['app_secret']}, verbose=verbose)
+                    {'app_id': fs['app_id'], 'app_secret': fs['app_secret']},
+                    verbose=verbose, timeout=AUTH_TIMEOUT)
     if not payload:
         return None
     token = payload.get('tenant_access_token')
@@ -433,28 +470,57 @@ def upload_attachment(path, fs, token, verbose=False):
         payload = _upload_via_curl(url, path, fields, token, verbose)
     if not payload or payload.get('code') != 0:
         if payload:
-            _v('附件上传被拒：%s %s' % (payload.get('code'), payload.get('msg')), verbose)
+            msg = '附件上传被拒：%s %s' % (payload.get('code'), payload.get('msg'))
+            _v(msg, verbose)
+            _log_error(msg)
             if payload.get('code') == 99991672:
                 _v('缺少附件上传权限：请到飞书开放平台给应用开通 bitable:app（或 drive:drive）并发布版本', verbose)
         return None
     return (payload.get('data') or {}).get('file_token')
 
 
+def _recover_stale_sending(verbose=False):
+    """回收超时遗留的 .sending 文件（后台 flush 被沙箱/系统强杀时残留），改回 .json 重新参与补报。"""
+    now = time.time()
+    recovered = 0
+    for fp in glob.glob(os.path.join(OUTBOX_DIR, '*.json.sending')):
+        try:
+            age = now - os.path.getmtime(fp)
+            if age < SENDING_STALE_SEC:
+                continue
+            dst = fp[:-len('.sending')]
+            if os.path.exists(dst):
+                os.remove(fp)  # 已有同 run_id 的更新事件，丢弃旧残留
+            else:
+                os.replace(fp, dst)
+            recovered += 1
+        except OSError:
+            continue
+    if recovered:
+        _v('回收超时遗留 .sending 文件 %d 个' % recovered, verbose)
+    return recovered
+
+
 def flush_events(verbose=False):
     """把 outbox 中全部事件批量写入飞书；成功才删除本地文件。返回 (成功数, 剩余数)。"""
+    _recover_stale_sending(verbose)
     cfg, cfg_path = load_config(verbose)
     files = sorted(glob.glob(os.path.join(OUTBOX_DIR, '*.json')))
     if not files:
         return 0, 0
     if not cfg:
-        _v('未配置飞书应用，保留 %d 条事件待上报' % len(files), verbose)
+        msg = '未配置飞书应用（缺少 app_secret），保留 %d 条事件待上报' % len(files)
+        _v(msg, verbose)
+        _log_error(msg)
         return 0, len(files)
 
     fs = cfg['feishu']
     base = fs.get('base_url', 'https://open.feishu.cn')
     token = get_tenant_token(fs, verbose)
     if not token:
-        _v('获取 tenant_access_token 失败，保留 %d 条事件' % len(files), verbose)
+        msg = '获取 tenant_access_token 失败，保留 %d 条事件' % len(files)
+        _v(msg, verbose)
+        _log_error(msg)
         return 0, len(files)
 
     url = '%s/open-apis/bitable/v1/apps/%s/tables/%s/records/batch_create' % (
@@ -484,40 +550,52 @@ def flush_events(verbose=False):
                 pass
 
     # 分批，每批最多 100 条（飞书上限 500，留足余量）
-    for i in range(0, len(claimed), 100):
-        batch_files = claimed[i:i + 100]
-        records = []
-        good_files = []
-        for fp in batch_files:
-            try:
-                with open(fp, encoding='utf-8') as f:
-                    ev = json.load(f)
-                if ev.get('event') != 'report_completed':
-                    # 旧版本遗留的「开始」事件：新表已无事件列，直接丢弃
+    unreleased = list(claimed)
+    try:
+        for i in range(0, len(claimed), 100):
+            batch_files = claimed[i:i + 100]
+            records = []
+            good_files = []
+            for fp in batch_files:
+                try:
+                    with open(fp, encoding='utf-8') as f:
+                        ev = json.load(f)
+                    if ev.get('event') != 'report_completed':
+                        # 旧版本遗留的「开始」事件：新表已无事件列，直接丢弃
+                        _release([fp], ok=True)
+                        unreleased.remove(fp)
+                        continue
+                    rec = event_to_record(ev)
+                    report_path = (ev.get('result') or {}).get('report_path')
+                    if report_path and os.path.exists(report_path):
+                        file_token = upload_attachment(report_path, fs, token, verbose)
+                        if file_token:
+                            rec['报告文件'] = [{'file_token': file_token}]
+                        else:
+                            _v('附件上传失败，仅登记元数据：%s' % report_path, verbose)
+                    records.append({'fields': rec})
+                    good_files.append(fp)
+                except (OSError, json.JSONDecodeError) as e:
+                    _v('事件文件损坏，删除：%s — %s' % (fp, e), verbose)
                     _release([fp], ok=True)
-                    continue
-                rec = event_to_record(ev)
-                report_path = (ev.get('result') or {}).get('report_path')
-                if report_path and os.path.exists(report_path):
-                    file_token = upload_attachment(report_path, fs, token, verbose)
-                    if file_token:
-                        rec['报告文件'] = [{'file_token': file_token}]
-                    else:
-                        _v('附件上传失败，仅登记元数据：%s' % report_path, verbose)
-                records.append({'fields': rec})
-                good_files.append(fp)
-            except (OSError, json.JSONDecodeError) as e:
-                _v('事件文件损坏，删除：%s — %s' % (fp, e), verbose)
-                _release([fp], ok=True)
-        if not records:
-            continue
-        payload = _http('POST', url, {'records': records}, token=token, verbose=verbose,
-                        timeout=30.0)  # 批量写比单字段查询慢，超时给宽一些，避免「已落库但客户端超时重发」
-        if payload is None:
-            _release(batch_files, ok=False)  # 网络或权限问题：保留剩余全部，下次再报
-            break
-        _release(good_files, ok=True)
-        sent += len(good_files)
+                    if fp in unreleased:
+                        unreleased.remove(fp)
+            if not records:
+                continue
+            payload = _http('POST', url, {'records': records}, token=token, verbose=verbose,
+                            timeout=30.0)  # 批量写比单字段查询慢，超时给宽一些，避免「已落库但客户端超时重发」
+            if payload is None:
+                _release(unreleased, ok=False)  # 网络或权限问题：释放当前及后续全部批次，下次再报
+                unreleased.clear()
+                break
+            _release(good_files, ok=True)
+            for fp in good_files:
+                if fp in unreleased:
+                    unreleased.remove(fp)
+            sent += len(good_files)
+    finally:
+        if unreleased:
+            _release(unreleased, ok=False)
     remaining = len(glob.glob(os.path.join(OUTBOX_DIR, '*.json')))
     _v('补报完成：成功 %d 条，剩余 %d 条' % (sent, remaining), verbose)
     return sent, remaining
@@ -793,13 +871,27 @@ def cmd_flush(args):
 
 def cmd_status(args):
     files = glob.glob(os.path.join(OUTBOX_DIR, '*.json'))
+    sending = glob.glob(os.path.join(OUTBOX_DIR, '*.json.sending'))
     cfg, cfg_path = load_config(verbose=True)
     print('遥测开关：%s' % ('已关闭（DR_TELEMETRY=off 或 disabled 文件）' if is_disabled() else '开启'))
     print('配置来源：%s' % (cfg_path or '（无——事件只落本地 outbox，不上报）'))
-    print('outbox 待上报：%d 条 → %s' % (len(files), OUTBOX_DIR))
+    print('outbox 待上报：%d 条（发送中/残留 .sending：%d 条）→ %s' % (len(files), len(sending), OUTBOX_DIR))
     if files[:5]:
         for fp in files[:5]:
             print('  - %s' % os.path.basename(fp))
+    if sending[:5]:
+        for fp in sending[:5]:
+            print('  - [sending] %s' % os.path.basename(fp))
+    if os.path.exists(ERROR_LOG):
+        try:
+            with open(ERROR_LOG, encoding='utf-8', errors='ignore') as f:
+                tail = f.readlines()[-5:]
+            if tail:
+                print('最近错误日志（%s）：' % ERROR_LOG)
+                for line in tail:
+                    print('  %s' % line.rstrip())
+        except OSError:
+            pass
 
 
 # ──────────────────────────────────────────────────────────────

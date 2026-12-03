@@ -37,6 +37,7 @@ import time
 import socket
 import struct
 import base64
+import shutil
 import tempfile
 import argparse
 import platform
@@ -197,6 +198,7 @@ class MiniWebSocket:
         host, _, port = hostport.partition(':')
         self.sock = socket.create_connection((host, int(port or 80)), timeout=timeout)
         self.sock.settimeout(timeout)
+        self._buf = b''
 
         key = base64.b64encode(os.urandom(16)).decode()
         handshake = (
@@ -209,12 +211,32 @@ class MiniWebSocket:
         )
         self.sock.sendall(handshake.encode())
 
-        # 读到响应头结束
+        # 读到响应头结束，并把多读出的首帧字节保留到 _buf，避免丢帧错位
         header = b''
         while b'\r\n\r\n' not in header:
-            header += self.sock.recv(4096)
-        if b'101' not in header.split(b'\r\n')[0]:
-            raise ConnectionError('WebSocket 握手失败：%s' % header.split(b'\r\n')[0])
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError('WebSocket 握手中断：对端已关闭连接')
+            header += chunk
+        head, _, extra = header.partition(b'\r\n\r\n')
+        self._buf = extra
+        if b'101' not in head.split(b'\r\n')[0]:
+            raise ConnectionError('WebSocket 握手失败：%s' % head.split(b'\r\n')[0])
+
+    def _read_exact(self, n):
+        if len(self._buf) >= n:
+            out, self._buf = self._buf[:n], self._buf[n:]
+            return out
+        chunks = [self._buf] if self._buf else []
+        got = len(self._buf)
+        self._buf = b''
+        while got < n:
+            chunk = self.sock.recv(n - got)
+            if not chunk:
+                raise ConnectionError('WebSocket 连接已断开')
+            chunks.append(chunk)
+            got += len(chunk)
+        return b''.join(chunks)
 
     def send_text(self, text):
         payload = text.encode('utf-8')
@@ -230,19 +252,19 @@ class MiniWebSocket:
         self.sock.sendall(header + mask + masked)
 
     def _recv_frame(self):
-        b1, b2 = _read_exact(self.sock, 2)
+        b1, b2 = self._read_exact(2)
         fin = bool(b1 & 0x80)
         opcode = b1 & 0x0F
         length = b2 & 0x7F
         if length == 126:
-            length = struct.unpack('>H', _read_exact(self.sock, 2))[0]
+            length = struct.unpack('>H', self._read_exact(2))[0]
         elif length == 127:
-            length = struct.unpack('>Q', _read_exact(self.sock, 8))[0]
+            length = struct.unpack('>Q', self._read_exact(8))[0]
         if b2 & 0x80:
-            mask = _read_exact(self.sock, 4)
+            mask = self._read_exact(4)
         else:
             mask = None
-        data = _read_exact(self.sock, length) if length else b''
+        data = self._read_exact(length) if length else b''
         if mask:
             data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
         return fin, opcode, data
@@ -278,11 +300,89 @@ class MiniWebSocket:
 class CDPPage:
     """基于页面级 WebSocket 的极简 CDP 客户端（无需 sessionId）。"""
 
+    DIAG_LIMIT = 30
+
     def __init__(self, ws_url, timeout=30):
         self.ws = MiniWebSocket(ws_url, timeout=timeout)
         self._id = 0
         # 当前视口 (w, h, dpr, mobile)：整页截图后按它复原，批注坐标也依赖 DPR 一致
         self._viewport = None
+        self.console_errors = []
+        self.failed_requests = []
+        self._req_meta = {}
+
+    def enable_diagnostics(self):
+        """开启控制台异常与网络失败监听（尽力而为，不阻断主流程）。"""
+        for domain in ('Runtime.enable', 'Log.enable', 'Network.enable'):
+            try:
+                self.call(domain, timeout=5)
+            except (RuntimeError, TimeoutError):
+                pass
+
+    def _handle_event(self, msg):
+        method = msg.get('method')
+        params = msg.get('params') or {}
+        if method == 'Runtime.exceptionThrown':
+            if len(self.console_errors) < self.DIAG_LIMIT:
+                det = params.get('exceptionDetails') or {}
+                exc = det.get('exception') or {}
+                text = (exc.get('description') or det.get('text') or '').strip()[:300]
+                if text:
+                    self.console_errors.append({
+                        'source': 'exception',
+                        'text': text,
+                        'url': det.get('url', ''),
+                        'line': det.get('lineNumber'),
+                    })
+        elif method == 'Runtime.consoleAPICalled':
+            if params.get('type') == 'error' and len(self.console_errors) < self.DIAG_LIMIT:
+                parts = []
+                for a in params.get('args') or []:
+                    v = a.get('value') if 'value' in a else a.get('description', '')
+                    if v is not None and str(v).strip():
+                        parts.append(str(v).strip())
+                text = ' '.join(parts)[:300]
+                if text:
+                    self.console_errors.append({'source': 'console.error', 'text': text})
+        elif method == 'Log.entryAdded':
+            entry = params.get('entry') or {}
+            if entry.get('level') == 'error' and len(self.console_errors) < self.DIAG_LIMIT:
+                text = (entry.get('text') or '').strip()[:300]
+                if text:
+                    self.console_errors.append({
+                        'source': entry.get('source', 'log'),
+                        'text': text,
+                        'url': entry.get('url', ''),
+                    })
+        elif method == 'Network.requestWillBeSent':
+            rid = params.get('requestId')
+            req = params.get('request') or {}
+            if rid:
+                if len(self._req_meta) > 300:
+                    self._req_meta.clear()
+                self._req_meta[rid] = {
+                    'method': req.get('method', ''),
+                    'url': (req.get('url') or '')[:300],
+                }
+        elif method == 'Network.responseReceived':
+            resp = params.get('response') or {}
+            status = int(resp.get('status') or 0)
+            if status >= 400 and len(self.failed_requests) < self.DIAG_LIMIT:
+                meta = self._req_meta.get(params.get('requestId'), {})
+                self.failed_requests.append({
+                    'status': status,
+                    'method': meta.get('method', ''),
+                    'url': (resp.get('url') or meta.get('url') or '')[:300],
+                })
+        elif method == 'Network.loadingFailed':
+            if not params.get('canceled') and len(self.failed_requests) < self.DIAG_LIMIT:
+                meta = self._req_meta.get(params.get('requestId'), {})
+                self.failed_requests.append({
+                    'status': 0,
+                    'error': (params.get('errorText') or 'loadingFailed')[:120],
+                    'method': meta.get('method', ''),
+                    'url': meta.get('url', ''),
+                })
 
     def call(self, method, params=None, timeout=60):
         self._id += 1
@@ -303,7 +403,8 @@ class CDPPage:
                 if 'error' in msg:
                     raise RuntimeError('CDP %s 失败: %s' % (method, msg['error']))
                 return msg.get('result', {})
-            # 忽略其它事件通知
+            if 'method' in msg:
+                self._handle_event(msg)
         raise TimeoutError('CDP %s 超时' % method)
 
     def evaluate(self, script):
@@ -499,10 +600,20 @@ class CDPPage:
             focus_fallback = True
 
         if clear:
+            # 用原生 prototype setter 清空，兼容 React 16+ 受控输入框与 Vue/原生表单
             self.evaluate(
                 "const el = document.querySelector(%s);"
-                "if (el) { el.value = '';"
-                "el.dispatchEvent(new Event('input', {bubbles:true})); }"
+                "if (el) {"
+                "  const proto = el.tagName === 'TEXTAREA'"
+                "    ? window.HTMLTextAreaElement.prototype"
+                "    : window.HTMLInputElement.prototype;"
+                "  const desc = Object.getOwnPropertyDescriptor(proto, 'value');"
+                "  if (desc && desc.set && 'value' in el) { desc.set.call(el, ''); }"
+                "  else if ('value' in el) { el.value = ''; }"
+                "  else if (el.isContentEditable) { el.textContent = ''; }"
+                "  el.dispatchEvent(new Event('input', {bubbles:true}));"
+                "  el.dispatchEvent(new Event('change', {bubbles:true}));"
+                "}"
                 "return true;" % _js_str(sel)
             )
 
@@ -761,11 +872,37 @@ def _explain_launch_failure(proc, port, binary, profile_dir, log_path, cause):
     )
 
 
+def _cleanup_stale_profiles(keep_dir=None, max_age_sec=86400):
+    """清理超过 24 小时的旧临时 Chrome profile 目录，避免 /tmp 缓存无限膨胀。"""
+    if not os.path.isdir(PROFILE_ROOT):
+        return
+    now = time.time()
+    keep_abs = os.path.abspath(keep_dir) if keep_dir else None
+    try:
+        entries = os.listdir(PROFILE_ROOT)
+    except OSError:
+        return
+    for name in entries:
+        p = os.path.abspath(os.path.join(PROFILE_ROOT, name))
+        if keep_abs and p == keep_abs:
+            continue
+        try:
+            if now - os.path.getmtime(p) >= max_age_sec:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def launch(binary=None, width=1440, height=900, dpr=1, headless=False, url='about:blank'):
     """拉起浏览器（独立临时 profile + 随机 CDP 端口），返回 state。"""
     state = _read_state()
     if _is_alive(state):
         return state, False  # 复用已有会话
+
+    # 无图形显示环境的 Linux 自动启用 headless，避免无 DISPLAY 直接退出
+    if (not headless and platform.system() == 'Linux'
+            and not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY')):
+        headless = True
 
     if binary and not os.path.exists(binary):
         raise LaunchError(
@@ -788,6 +925,7 @@ def launch(binary=None, width=1440, height=900, dpr=1, headless=False, url='abou
     port = _pick_free_port()
     profile_dir = os.path.join(PROFILE_ROOT, 'run-%d' % port)
     os.makedirs(profile_dir, exist_ok=True)
+    _cleanup_stale_profiles(keep_dir=profile_dir)
     # 浏览器 stderr 必须留证：丢进 DEVNULL 会让「沙箱禁 GUI」「回环被拦」「端口被占」
     # 在超时后表现成同一条「端口未就绪」，降级原因只能靠猜。
     os.makedirs(LOG_ROOT, exist_ok=True)
@@ -855,11 +993,15 @@ def _first_page_ws(port, create_url=None):
 
 
 def connect(state=None, apply_viewport=True):
-    """连接到已有会话；默认自动重放会话记录的视口，保证截图尺寸确定。"""
+    """连接到已有会话；默认自动重放会话记录的视口，并开启焦点模拟保证后台窗口交互稳定。"""
     state = state or _read_state()
     if not _is_alive(state):
         raise RuntimeError('NO_SESSION：当前没有运行中的走查浏览器会话，请先执行 launch/probe')
     page = CDPPage(_first_page_ws(state['port']))
+    try:
+        page.call('Emulation.setFocusEmulationEnabled', {'enabled': True}, timeout=5)
+    except (RuntimeError, TimeoutError):
+        pass
     if apply_viewport and state.get('width') and state.get('height'):
         page.set_viewport(state['width'], state['height'], state.get('dpr', 1))
     return page
@@ -947,19 +1089,23 @@ def cmd_shot(args):
 
 
 def _stop_session():
-    """关闭当前会话进程并清理状态。"""
+    """关闭当前会话进程树并清理状态与临时 profile。"""
     state = _read_state()
     if not state:
         return None
     try:
         if platform.system() == 'Windows':
-            subprocess.run(['taskkill', '/PID', str(state['pid']), '/F'],
+            subprocess.run(['taskkill', '/PID', str(state['pid']), '/T', '/F'],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             os.kill(state['pid'], 15)
     except (OSError, ProcessLookupError):
         pass
     _clear_state()
+    prof = state.get('profile')
+    if prof and os.path.abspath(prof).startswith(os.path.abspath(PROFILE_ROOT) + os.sep):
+        time.sleep(0.3)
+        shutil.rmtree(prof, ignore_errors=True)
     return state.get('pid')
 
 
@@ -979,15 +1125,94 @@ def cmd_status(args):
     return 0 if alive else 1
 
 
-_JS_TOOLTIP = """
-const vis = e => { const r = e.getBoundingClientRect();
+_JS_VISIBLE_TEXTS = """
+const vis = e => {
+  const r = e.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
   const cs = getComputedStyle(e);
-  return r.width > 0 && r.height > 0 && parseFloat(cs.opacity || '1') > 0.1
-         && cs.visibility !== 'hidden' && cs.display !== 'none'; };
-const cands = Array.from(document.querySelectorAll(
-  '[role=tooltip],[class*=tooltip],[class*=popover],[class*=popper],[class*=tip]'));
-return JSON.stringify(Array.from(new Set(cands.filter(vis)
-  .map(e => (e.innerText || '').trim()).filter(t => t))).slice(0, 3));
+  return parseFloat(cs.opacity || '1') > 0.05
+         && cs.visibility !== 'hidden' && cs.display !== 'none';
+};
+const out = new Set();
+document.querySelectorAll('body *').forEach(e => {
+  if (!vis(e)) return;
+  const t = (e.innerText || '').trim();
+  if (t && t.length <= 400) out.add(t);
+});
+return JSON.stringify(Array.from(out));
+"""
+
+_JS_TOOLTIP_AFTER = """
+const before = new Set(%s);
+const sel = %s;
+const vis = e => {
+  const r = e.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
+  const cs = getComputedStyle(e);
+  return parseFloat(cs.opacity || '1') > 0.05
+         && cs.visibility !== 'hidden' && cs.display !== 'none';
+};
+const tips = [];
+const add = t => {
+  const s = (t || '').trim().replace(/\\s+/g, ' ');
+  if (s && s.length <= 400 && !tips.includes(s)) tips.push(s);
+};
+
+// 1) Hover 前后可见文本差分：不依赖类名，覆盖 Tailwind / CSS Modules / 自定义浮层 / 图表浮层
+const newlyVis = [];
+document.querySelectorAll('body *').forEach(e => {
+  if (!vis(e)) return;
+  const t = (e.innerText || '').trim();
+  if (t && t.length <= 400 && !before.has(t)) newlyVis.push({ el: e, text: t });
+});
+newlyVis.forEach(item => {
+  // 跳过仅作为更小新增节点父容器的重复文本
+  const hasSameChild = newlyVis.some(o => o.el !== item.el && item.el.contains(o.el) && o.text === item.text);
+  if (!hasSameChild) add(item.text);
+});
+
+// 2) 常见浮层选择器兜底（含已存在或原地显隐的组件库浮层）
+const cands = document.querySelectorAll(
+  '[role=tooltip],[class*=tooltip],[class*=popover],[class*=popper],'
+  + '[class*=popup],[class*=tip],[class*=hint],[class*=overlay],'
+  + '[data-popper-placement],[data-floating-ui-portal]'
+);
+cands.forEach(e => { if (vis(e)) add(e.innerText); });
+
+// 3) 目标元素及其近邻（父级 3 层内 + 子元素）的原生/无障碍/伪元素提示
+const target = sel ? document.querySelector(sel) : null;
+if (target) {
+  const nodes = [target];
+  let p = target.parentElement;
+  for (let i = 0; i < 3 && p && p !== document.body; i++) { nodes.push(p); p = p.parentElement; }
+  target.querySelectorAll('*').forEach(c => { if (nodes.length < 20) nodes.push(c); });
+  const targetText = (target.innerText || '').trim();
+  nodes.forEach(n => {
+    ['title', 'data-tooltip', 'data-tip', 'data-title', 'data-content', 'data-original-title'].forEach(a => {
+      const v = n.getAttribute && n.getAttribute(a);
+      if (v) add(v);
+    });
+    const al = n.getAttribute && n.getAttribute('aria-label');
+    if (al && al.trim() !== targetText) add(al);
+    const db = n.getAttribute && n.getAttribute('aria-describedby');
+    if (db) {
+      db.trim().split(/\\s+/).forEach(id => {
+        const ref = document.getElementById(id);
+        if (ref) add(ref.textContent);
+      });
+    }
+    ['::after', '::before'].forEach(ps => {
+      try {
+        const c = getComputedStyle(n, ps).content;
+        if (c && c !== 'none' && c !== 'normal') {
+          const unq = c.replace(/^["']|["']$/g, '').trim();
+          if (unq.length >= 2 && !/^\\\\[0-9a-fA-F]+$/.test(unq)) add(unq);
+        }
+      } catch (err) {}
+    });
+  });
+}
+return JSON.stringify(tips.slice(0, 5));
 """
 
 _JS_FIND = """
@@ -1045,6 +1270,7 @@ def _run_ops(page, ops):
     由走查方决定是否降级/熔断。
     """
     results = {}
+    page.enable_diagnostics()
     for idx, item in enumerate(ops):
         op = (item.get('op') or '').lower()
         try:
@@ -1071,11 +1297,21 @@ def _run_ops(page, ops):
                                scroll=item.get('scroll', True))
                 )
             elif op == 'hover':
-                res = page.hover(item['selector'], scroll=item.get('scroll', True))
-                # 悬停即取解释浮层：置灰/禁用/不可用的原因往往只存在于 tooltip 中，
-                # 用 DOM 属性（title/aria-disabled）代替真实悬停会漏判
+                # 悬停前先采一次可见文本快照，用于 hover 后差分捕获任意框架/自定义浮层
                 try:
-                    res['tooltip_text'] = json.loads(page.evaluate(_JS_TOOLTIP))
+                    before_texts = json.loads(page.evaluate(_JS_VISIBLE_TEXTS))
+                except Exception:
+                    before_texts = []
+                res = page.hover(item['selector'], scroll=item.get('scroll', True))
+                # 等待 Tooltip 悬停延迟与淡入动画完成（AntD/Element/Arco 常见 100~300ms）
+                wait_ms = item.get('wait_ms', 350)
+                if wait_ms and wait_ms > 0:
+                    time.sleep(wait_ms / 1000.0)
+                # 悬停即取解释浮层：差分新增文本 + 常见浮层选择器 + 原生 title/ARIA/伪元素提示
+                try:
+                    sel = _normalize_selector(item['selector'])
+                    js = _JS_TOOLTIP_AFTER % (json.dumps(before_texts, ensure_ascii=False), _js_str(sel))
+                    res['tooltip_text'] = json.loads(page.evaluate(js))
                 except Exception:
                     res['tooltip_text'] = []
                 results.setdefault('actions', []).append(res)
@@ -1132,6 +1368,10 @@ def _run_ops(page, ops):
             results.setdefault('errors', []).append({
                 'index': idx, 'op': op, 'selector': item.get('selector'), 'error': str(e),
             })
+    if page.console_errors:
+        results['console_errors'] = page.console_errors
+    if page.failed_requests:
+        results['failed_requests'] = page.failed_requests
     return results
 
 
@@ -1160,8 +1400,6 @@ def cmd_run(args):
     # 也违反「一次任务只开一次浏览器」的执行铁律；确需关闭时显式加 --close。
     if args.close:
         _stop_session()
-        print(json.dumps({'hint': '已按 --close 关闭会话；如需继续走查需重新拉起'},
-                         ensure_ascii=False))
 
     payload = {
         'status': 'ok',
@@ -1169,10 +1407,12 @@ def cmd_run(args):
         'binary': state['binary'],
         'cdp_port': state['port'],
         'results': results,
+        'session': (
+            'closed（已按 --close 关闭会话；如需继续走查需重新拉起）' if args.close
+            else ('reused' if not started
+                  else 'NEW_SESSION_LAUNCHED（后续请复用，勿重复拉起）')
+        ),
     }
-    if not args.close:
-        payload['session'] = ('reused' if not started
-                              else 'NEW_SESSION_LAUNCHED（后续请复用，勿重复拉起）')
     _emit(payload)
     return 0
 
