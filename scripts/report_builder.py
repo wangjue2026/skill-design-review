@@ -60,22 +60,31 @@ P4_CAP = 10.0
 
 # 合法问题等级（写错即校验失败，不再静默按 0 分处理）
 VALID_SEVERITIES = ('p2', 'p3', 'p4')
-VALID_DIM_IDS = (1, 2, 3, 4)
+VALID_DIM_IDS = (1, 2, 3)
+
+# 编译器防伪指纹（禁止 AI 绕过脚本手写 HTML 报告；准出自检强制校验该指纹）
+GENERATOR_SIGNATURE = 'design-review-report-builder/v2.1'
 
 # 归因标签（root_cause）：
-#   flow   = 流程/交互实现缺陷，与数据无关 —— 计分
-#   sample = 样本数据不自洽（换真实数据即消失） —— **记录但不计分**
-#   polish = 视觉/文案打磨 —— 计分，且天然只到 P3/P4
-# 判定口诀：把这条问题里的对象名/数值换成一个真实的，问题还在吗？在 → flow；不在 → sample。
-VALID_ROOT_CAUSES = ('flow', 'sample', 'polish')
+#   flow         = 需求/交互/体验缺陷（含技术实现直接导致体验很糟糕的问题） —— 计分（主屏核心卡片）
+#   polish       = 视觉/文案细节打磨 —— 计分，且只到 P3/P4
+#   sample       = Mock 样本数据不自洽（换真实数据即消失） —— **不计分，归入底部紧凑清单表**
+#   demo_stub    = Demo 原型未接后端导致的静态桩/待研发与产品定义逻辑 —— **不计分，归入底部紧凑清单表**
+#   tech_upgrade = 底层技术有更优雅方案可进一步提升体验的技术升级建议（当前体验尚可，交研发分析决策） —— **不计分，归入底部紧凑清单表**
+VALID_ROOT_CAUSES = ('flow', 'sample', 'demo_stub', 'tech_upgrade', 'polish')
+PENDING_DEF_ROOT_CAUSES = ('sample', 'demo_stub', 'tech_upgrade')
 ROOT_CAUSE_DISPLAY = {
-    'flow': '实现缺陷',
-    'sample': '样本数据 · 不计分',
+    'flow': '需求/体验设计缺陷',
+    'sample': 'Mock样本数据 · 待对齐',
+    'demo_stub': '原型静态桩 · 待定义',
+    'tech_upgrade': '技术升级建议 · 研发评估',
     'polish': '视觉/文案打磨',
 }
 ROOT_CAUSE_CLASS = {
     'flow': 'tag-root-flow',
     'sample': 'tag-root-sample',
+    'demo_stub': 'tag-root-demo-stub',
+    'tech_upgrade': 'tag-root-tech-upgrade',
     'polish': 'tag-root-polish',
 }
 
@@ -83,15 +92,19 @@ ROOT_CAUSE_CLASS = {
 def root_cause_of(issue):
     """读取归因标签；未填按 flow 处理（兼容历史 issues JSON）。"""
     rc = str((issue or {}).get('root_cause') or 'flow').strip().lower()
+    if rc in ('tbd', 'pending_definition', 'mock', 'mock_tbd'):
+        return 'demo_stub'
+    if rc in ('tech', 'tech_suggestion', 'upgrade'):
+        return 'tech_upgrade'
     return rc if rc in VALID_ROOT_CAUSES else 'flow'
 
 
 def is_sample_issue(issue):
-    """样本数据类问题：照常记录与展示，但不参与任何扣分。"""
-    return root_cause_of(issue) == 'sample'
+    """非设计缺陷类事项（Mock 样本 / 原型静态桩 / 纯技术升级建议）：统一归入底部紧凑清单表，不参与扣分，不计入维度问题数。"""
+    return root_cause_of(issue) in PENDING_DEF_ROOT_CAUSES
 
 
-# 四维结论标准字典与样式映射（与 SKILL.md §4 严格一致，禁止同义词）
+# 三维结论标准字典与样式映射（与 SKILL.md §4 严格一致，禁止同义词）
 VALID_DIM_ENUMS = {
     'dim1': {
         '超预期达成': 'result-pass', '达成': 'result-pass', '基础达成': 'result-warning',
@@ -105,10 +118,6 @@ VALID_DIM_ENUMS = {
         '通过': 'result-pass', '基本通过，有优化空间': 'result-pass', '基础达成': 'result-warning',
         '未达成': 'result-fail', '未显式走查': ''
     },
-    'dim4': {
-        '完备': 'result-pass', '基本完备，存在边缘缺失': 'result-pass', '完备性不足': 'result-warning',
-        '严重缺失': 'result-fail', '未显式走查': ''
-    }
 }
 
 # 允许「0 问题」的满分结论词；其余结论必须 ≥1 个问题
@@ -116,15 +125,13 @@ FULL_SCORE_RESULTS = {
     'dim1': {'超预期达成', '达成'},
     'dim2': {'符合'},
     'dim3': {'通过'},
-    'dim4': {'完备'},
 }
 
-# 4 大维度默认意图定义
+# 3 大维度默认意图定义
 DEFAULT_INTENTS = {
     1: '验证核心用户主任务剧本的通畅度与体验目标闭环',
     2: '评估方案与产品愿景、品牌内核及更高维解法的契合度',
     3: '排查通用 UX 交互原则、表单校验、防错及状态反馈合规性',
-    4: '扫描全状态矩阵、极端临界数据与环境自适应能力'
 }
 
 # ──────────────────────────────────────────────────────────────
@@ -184,12 +191,52 @@ def calculate_score(issues):
 #  过程账本（ledger.json）读取与覆盖声明
 # ──────────────────────────────────────────────────────────────
 
-# 与 scripts/ledger.py 的 STAGES 保持一致
+# 与 scripts/ledger.py 的 STAGES 保持一致（黑盒任务走查前移于白盒静态扫描）
 STAGE_NAMES = {
-    'p0': '建账与假设', 'p1': '静态扫描', 'p2': '全景快照', 'p3': '任务剧本走查',
-    'p4': '维度2初判', 'p5': '全状态取证', 'p6': '定向交互取证',
+    'p0': '建账与假设', 'p1': '全景快照', 'p2': '任务剧本走查(黑盒)', 'p3': '静态扫描与归因(白盒)',
+    'p4': '维度2初判', 'p5': '渲染与交互状态取证', 'p6': '定向交互防错取证',
     'p7': '维度2终判', 'p8': '收口对账', 'p9': '定级与报告',
 }
+
+
+def load_ledger_index(ledger_dir):
+    """读取 ledger.json 并按条目 id 建立索引，供 validate_dataset 做 evidence_ledger_id 实证绑定校验。
+    未传 ledger_dir、账本不存在或为空时返回 None。
+    """
+    if not ledger_dir:
+        return None
+    path = os.path.join(ledger_dir, 'ledger.json')
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    items = data.get('items') or []
+    if not items:
+        return None
+    return {str(i['id']).strip(): i for i in items if isinstance(i, dict) and i.get('id')}
+
+
+def _parse_evidence_ledger_ids(issue):
+    """解析 issues[].evidence_ledger_id（支持单字符串、逗号分隔字符串或字符串数组）。"""
+    raw = issue.get('evidence_ledger_id')
+    if raw is None:
+        raw = issue.get('evidence_ledger_ids')
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        out = []
+        for x in raw:
+            s = str(x or '').strip()
+            if s:
+                out.append(s)
+        return out
+    s = str(raw).strip()
+    if not s:
+        return []
+    return [p.strip() for p in re.split(r'[,，、\s]+', s) if p.strip()]
 
 
 def read_ledger(ledger_dir):
@@ -366,10 +413,17 @@ def resolve_dimensions(issue):
 
 
 def count_dim_issues(issues):
-    """按维度统计问题数（结构化归属 + 排除答辩免责项）。"""
+    """按维度统计有效设计问题数（结构化归属 + 排除答辩免责项 + 排除 Mock/待定义项）。
+
+    为什么排除 sample/demo_stub：
+      样本数据未对齐或 Demo 静态桩未接后端不代表 UX 设计方案有缺陷，
+      若计入顶部三维结论表的问题数，会迫使零设计缺陷的维度无法给满分结论词。
+    """
     counts = {i: [] for i in VALID_DIM_IDS}
     for issue in issues:
         if not isinstance(issue, dict):
+            continue
+        if is_sample_issue(issue):
             continue
         defense = issue.get('defense') or {}
         if str(defense.get('status', '')).lower() in ('waived', 'passed', 'accepted'):
@@ -384,11 +438,12 @@ def count_dim_issues(issues):
 #  准出前的 schema 校验（errors 非空则拒绝出报告）
 # ──────────────────────────────────────────────────────────────
 
-def validate_dataset(data, assets_dir=None):
+def validate_dataset(data, assets_dir=None, ledger_index=None):
     """报告生成前的数据校验，返回 (errors, warnings)。
 
     errors 非空必须阻止出报告：一份带假分数、断链截图或矛盾结论的 HTML 报告，
     危害远大于少出一份报告。warnings 只提示，不阻断。
+    当传入 ledger_index（即使用 --ledger）时，同时强校验 P2 / flow 问题对 ledger.json 实证条目的绑定。
     """
     errors, warnings = [], []
 
@@ -404,7 +459,7 @@ def validate_dataset(data, assets_dir=None):
         errors.append('`issues` 必须是数组')
         issues = []
     if not issues:
-        warnings.append('`issues` 为空：报告将没有任何问题卡片（零问题时四维结论应为满分白名单词）')
+        warnings.append('`issues` 为空：报告将没有任何问题卡片（零问题时三维结论应为满分白名单词）')
 
     title_counter = {}
     for idx, issue in enumerate(issues, 1):
@@ -418,14 +473,19 @@ def validate_dataset(data, assets_dir=None):
             errors.append(f'{prefix}.severity = {issue.get("severity")!r} 非法，只能是 p2 / p3 / p4')
 
         rc_raw = str(issue.get('root_cause') or '').strip().lower()
-        if rc_raw and rc_raw not in VALID_ROOT_CAUSES:
+        if rc_raw and rc_raw not in VALID_ROOT_CAUSES and rc_raw not in ('tbd', 'pending_definition', 'mock', 'mock_tbd', 'tech', 'tech_suggestion', 'upgrade'):
             errors.append(
-                f'{prefix}.root_cause = {issue.get("root_cause")!r} 非法，只能是 flow / sample / polish'
+                f'{prefix}.root_cause = {issue.get("root_cause")!r} 非法，'
+                f'请修改为白名单值之一：flow（需求/体验设计缺陷） | polish（视觉/文案打磨） | sample（Mock样本数据待对齐） | demo_stub（原型静态桩待定义） | tech_upgrade（技术升级建议·研发评估）'
             )
-        if rc_raw == 'sample' and sev == 'p2':
+        if rc_raw in ('sample', 'demo_stub', 'tech_upgrade', 'tbd', 'pending_definition', 'tech', 'tech_suggestion', 'upgrade') and sev == 'p2':
             warnings.append(
-                f'{prefix} 为样本数据类（不计分）却定为 p2：建议按 p3/p4 呈现，'
-                f'避免与「主流程阻塞」混淆（p2 只留给与数据无关的实现/流程缺陷）'
+                f'{prefix} 为非设计缺陷类（不计分）却定为 p2：建议按 p3/p4 标注，'
+                f'若该技术实现已导致用户端体验很糟糕，请将 root_cause 改为 flow 纳入正式问题计数'
+            )
+        if rc_raw == 'polish' and sev == 'p2':
+            errors.append(
+                f'{prefix} root_cause="polish"（视觉/文案打磨）严禁定为 p2，请降级为 p3 或 p4'
             )
 
         for field in ('title', 'related_task', 'tried_path', 'description',
@@ -435,7 +495,7 @@ def validate_dataset(data, assets_dir=None):
 
         dims = resolve_dimensions(issue)
         if not dims:
-            errors.append(f'{prefix} 未声明归属维度：请填写 `dimensions: [1|2|3|4]`')
+            errors.append(f'{prefix} 未声明归属维度：请填写 `dimensions: [1|2|3]`（已废弃维度 4）')
 
         raw_dims = issue.get('dimensions')
         if isinstance(raw_dims, list) and len(set(raw_dims)) > 1:
@@ -463,6 +523,47 @@ def validate_dataset(data, assets_dir=None):
                 errors.append(
                     f'{prefix}.img_file=`{img}` 在 Reports/assets 下不存在'
                     f'（正式问题必须绑定有效截图；确实无界面证据请留空）'
+                )
+
+        # 账本实证强绑定校验（传入 --ledger 且账本非空时启用，堵住口头编造 tried_path）
+        if ledger_index is not None:
+            ev_ids = _parse_evidence_ledger_ids(issue)
+            rc_norm = root_cause_of(issue)
+            defense_st = str((issue.get('defense') or {}).get('status', '')).lower()
+            is_waived = defense_st in ('waived', 'passed', 'accepted')
+            if ev_ids:
+                missing_ids = [eid for eid in ev_ids if eid not in ledger_index]
+                if missing_ids:
+                    errors.append(
+                        f'{prefix}.evidence_ledger_id 包含不存在的账本条目：{missing_ids}（请核对 ledger.json 中的 id）'
+                    )
+                found_items = [ledger_index[eid] for eid in ev_ids if eid in ledger_index]
+                if found_items:
+                    done_items = [it for it in found_items if it.get('status') == 'done']
+                    if not done_items:
+                        errors.append(
+                            f'{prefix}.evidence_ledger_id={ev_ids} 关联的账本条目均未完成'
+                            f'（status 必须为 done，不得引用 pending/not_reachable 条目作为实证；未完成实证请移入 hypotheses）'
+                        )
+                    elif not is_waived:
+                        labels = [str(it.get('label') or '').upper() for it in done_items]
+                        has_i = any('I' in lb for lb in labels)
+                        has_r = any('R' in lb for lb in labels)
+                        if sev == 'p2' and not has_i:
+                            errors.append(
+                                f'{prefix} 定为 P2，但其关联的已完成账本条目 {ev_ids} 无交互实证记录'
+                                f'（label 必须含 I，如 I / R+I / S+I，当前为 {labels}）；请补充真实交互取证或降级/移入 hypotheses'
+                            )
+                        elif rc_norm == 'flow' and not (has_i or has_r):
+                            warnings.append(
+                                f'{prefix}（root_cause=flow）关联的账本条目 {ev_ids} 仅含静态标签 {labels}，'
+                                f'请确认已完成真实渲染或交互验证（label 含 I 或 R）'
+                            )
+            elif not is_waived and (sev == 'p2' or rc_norm == 'flow'):
+                errors.append(
+                    f'{prefix} 为核心设计/体验缺陷（{sev.upper()} / {rc_norm}），使用 --ledger 时必须填写 '
+                    f'`evidence_ledger_id` 绑定 ledger.json 中已完成的实证条目 ID（P2 须关联 label 含 I 的 done 条目）；'
+                    f'若未实测请移入 hypotheses'
                 )
 
         title = str(issue.get('title', '')).strip()
@@ -500,7 +601,7 @@ def validate_dataset(data, assets_dir=None):
             warnings.append(f'dimensions.dim{i}_explanation 为空')
 
     if issues and all_unwalked:
-        errors.append('`issues` 非空但四维结论全部为「未显式走查」：请填写本次实际检视的维度结论')
+        errors.append('`issues` 非空但三维结论全部为「未显式走查」：请填写本次实际检视的维度结论')
 
     hist = data.get('score_history') or {}
     declared = hist.get('initial_score')
@@ -543,12 +644,80 @@ def _esc(value):
     return html.escape('' if value is None else str(value), quote=True)
 
 
-# 维度展示名：仅用于卡片标签，与 SKILL.md 四维命名保持一致
+def _format_inline_markup(escaped_text):
+    """在已完成 HTML 转义的安全文本上，转换模型常写的 **加粗** 与 `行内代码`，避免裸露 Markdown 符号。"""
+    s = re.sub(r'`([^`\n]+)`', r'<code>\1</code>', escaped_text)
+    s = re.sub(r'\*\*([^*\n]+)\*\*', r'<strong>\1</strong>', s)
+    return s
+
+
+_CIRCLED_NUM_RE = re.compile(r'(?:^|[；;。\s])\s*(?:[①②③④⑤⑥⑦⑧⑨⑩])\s*')
+_NUMBERED_LINE_RE = re.compile(r'^\s*(?:\d+[\.\)、]|[①②③④⑤⑥⑦⑧⑨⑩]|[-•*])\s+(.*)$')
+
+
+def _format_rich_text(value, fallback='—'):
+    """跨模型统一富文本排版器：
+    - 自动将换行分隔的 `1. / - / ①` 列表，或单行内用 `① ...；② ...` 串写的多步路径，
+      统一归一化为整洁的 `<ol/ul class="step-list">`；
+    - 自动将 `**bold**` / `` `code` `` 转为 `<strong>` / `<code>`；
+    - 普通多段换行拆为独立 `<p>`，彻底消除不同模型输出排版参差不齐的问题。
+    """
+    raw = str(value if value is not None else '').strip()
+    if not raw:
+        return f'<div class="rich-text"><p>{_esc(fallback)}</p></div>'
+
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+
+    # 情况 A：单行内用 ①...②...③... 连续串写（常见于 tried_path / solution）
+    if len(lines) == 1 and len(re.findall(r'[①②③④⑤⑥⑦⑧⑨⑩]', lines[0])) >= 2:
+        parts = [p.strip(' ；;。') for p in re.split(r'\s*[①②③④⑤⑥⑦⑧⑨⑩]\s*', lines[0]) if p.strip(' ；;。')]
+        if len(parts) >= 2:
+            lis = ''.join(f'<li>{_format_inline_markup(_esc(p))}</li>' for p in parts)
+            return f'<div class="rich-text"><ol class="step-list">{lis}</ol></div>'
+
+    # 情况 B：多行且大部分行以数字序号或列表符开头
+    if len(lines) >= 2:
+        matched = [_NUMBERED_LINE_RE.match(ln) for ln in lines]
+        if sum(1 for m in matched if m) >= max(2, len(lines) - 1):
+            is_ordered = bool(re.match(r'^\s*(?:\d+[\.\)、]|[①②③④⑤⑥⑦⑧⑨⑩])', lines[0]))
+            tag = 'ol' if is_ordered else 'ul'
+            items_html = []
+            for ln, m in zip(lines, matched):
+                body = m.group(1) if m else ln
+                items_html.append(f'<li>{_format_inline_markup(_esc(body))}</li>')
+            return f'<div class="rich-text"><{tag} class="step-list">{"".join(items_html)}</{tag}></div>'
+
+    # 情况 C：普通段落（保留换行分段）
+    paras = ''.join(f'<p>{_format_inline_markup(_esc(ln))}</p>' for ln in lines)
+    return f'<div class="rich-text">{paras}</div>'
+
+
+def _resolve_img_url(img_file, standalone=False, assets_dir=None):
+    """解析截图 URL（标准版返回相对路径，standalone 版返回 Base64 Data URI；不存在返回空串）。"""
+    name = str(img_file or '').strip()
+    if not name:
+        return ''
+    img_path = asset_path(name, assets_dir)
+    if not img_path or not os.path.exists(img_path):
+        return ''
+    if standalone:
+        try:
+            with open(img_path, 'rb') as f:
+                img_data = f.read()
+            ext = os.path.splitext(name)[1].lower()
+            mime = 'image/png' if ext == '.png' else ('image/jpeg' if ext in ('.jpg', '.jpeg') else 'image/gif')
+            return f"data:{mime};base64,{base64.b64encode(img_data).decode('utf-8')}"
+        except OSError as e:
+            print(f"Error encoding image {name}: {e}")
+            return f"assets/{name}"
+    return f"assets/{name}"
+
+
+# 维度展示名：仅用于卡片标签，与 SKILL.md 三维命名保持一致
 DIM_NAMES = {
     1: '维度 1：体验目标达成',
     2: '维度 2：产品理念契合度',
     3: '维度 3：常规交互Checklist',
-    4: '维度 4：方案完备性检视',
 }
 
 
@@ -562,23 +731,7 @@ def _dimension_label(issue):
 def build_issue_card(issue, standalone=False, assets_dir=None):
     img_file = str(issue.get('img_file') or '').strip()
     sev = str(issue.get('severity') or 'p3').lower()
-    img_path = asset_path(img_file, assets_dir) if img_file else ''
-    img_exists = bool(img_path) and os.path.exists(img_path)
-
-    img_url = ''
-    if img_exists:
-        if standalone:
-            try:
-                with open(img_path, 'rb') as f:
-                    img_data = f.read()
-                ext = os.path.splitext(img_file)[1].lower()
-                mime = 'image/png' if ext == '.png' else ('image/jpeg' if ext in ('.jpg', '.jpeg') else 'image/gif')
-                img_url = f"data:{mime};base64,{base64.b64encode(img_data).decode('utf-8')}"
-            except OSError as e:
-                print(f"Error encoding image {img_file}: {e}")
-                img_url = f"assets/{img_file}"
-        else:
-            img_url = f"assets/{img_file}"
+    img_url = _resolve_img_url(img_file, standalone=standalone, assets_dir=assets_dir)
 
     if img_url:
         media_html = f"""<div class="issue-img-wrapper" onclick="openLightbox(this.querySelector('img').src)">
@@ -586,15 +739,14 @@ def build_issue_card(issue, standalone=False, assets_dir=None):
                         </div>
                         <p class="image-caption">{_esc(issue.get('image_caption') or '点击可放大查看截图证据')}</p>"""
     else:
-        # 区分「确实无界面证据」与「引用了不存在的文件」：后者必须在报告上留痕，不能伪装成静态审查
         if img_file:
             ph_title = '截图文件缺失'
-            ph_tip = f'未在 Reports/assets 中找到 {img_file} · 结论仅供参考'
+            ph_tip = f'未在任务目录 assets 中找到 {img_file} · 结论仅供参考'
             ph_caption = issue.get('image_caption') or f'证据缺失：未找到 {img_file}'
         else:
-            ph_title = '截图未获取或此问题关联界面不存在'
-            ph_tip = '代码静态审查发现 · 状态插槽未定义'
-            ph_caption = issue.get('image_caption') or '说明：经源码静态检视，该状态组件在原型中未被定义或未提供独立渲染视图'
+            ph_title = '该状态或插槽未提供可渲染视图'
+            ph_tip = '浏览器走查联动源码核验 · 状态插槽未定义'
+            ph_caption = issue.get('image_caption') or '说明：经浏览器实证走查与组件结构核验，该异常/空状态视图未被定义'
         media_html = f"""<div class="issue-img-placeholder">
                             <svg viewBox="0 0 24 24">
                                 <path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/>
@@ -633,7 +785,7 @@ def build_issue_card(issue, standalone=False, assets_dir=None):
             re_verif_html = f"""
                         <div class="defense-block re-verification">
                             <h5>🔍 二次实证走查事实</h5>
-                            <p>{_esc(re_fact)}</p>
+                            {_format_rich_text(re_fact)}
                         </div>"""
 
         defense_html = f"""
@@ -648,12 +800,12 @@ def build_issue_card(issue, standalone=False, assets_dir=None):
                     <div class="defense-content-grid">
                         <div class="defense-block user-argument">
                             <h5>👤 答辩陈述与业务事实</h5>
-                            <p>{_esc(defense.get('user_argument') or '—')}</p>
+                            {_format_rich_text(defense.get('user_argument'))}
                         </div>
                         {re_verif_html}
                         <div class="defense-block reviewer-verdict">
                             <h5>🏛️ 资深设计师复议裁决</h5>
-                            <p>{_esc(defense.get('reviewer_verdict') or '—')}</p>
+                            {_format_rich_text(defense.get('reviewer_verdict'))}
                         </div>
                     </div>
                 </div>"""
@@ -683,27 +835,27 @@ def build_issue_card(issue, standalone=False, assets_dir=None):
                     <div class="issue-detail-panel">
                         <div class="issue-field">
                             <h4>对应任务</h4>
-                            <p>{_esc(issue.get('related_task') or '—')}</p>
+                            {_format_rich_text(issue.get('related_task'))}
                         </div>
                         <div class="issue-field">
                             <h4>已尝试路径</h4>
-                            <p>{_esc(issue.get('tried_path') or '—')}</p>
+                            {_format_rich_text(issue.get('tried_path'))}
                         </div>
                         <div class="issue-field">
                             <h4>替代路径检查</h4>
-                            <p>{_esc(issue.get('alternative_path_check') or '—')}</p>
+                            {_format_rich_text(issue.get('alternative_path_check'))}
                         </div>
                         <div class="issue-field">
                             <h4>问题描述</h4>
-                            <p>{_esc(issue.get('description'))}</p>
+                            {_format_rich_text(issue.get('description'))}
                         </div>
                         <div class="issue-field">
                             <h4>业务影响</h4>
-                            <p>{_esc(issue.get('business_impact'))}</p>
+                            {_format_rich_text(issue.get('business_impact'))}
                         </div>
                         <div class="solution-box">
                             <h4>建议改进方案</h4>
-                            <p>{_esc(issue.get('solution'))}</p>
+                            {_format_rich_text(issue.get('solution'))}
                         </div>
                     </div>
                 </div>
@@ -711,81 +863,184 @@ def build_issue_card(issue, standalone=False, assets_dir=None):
             </div>
 """
 
-def split_dim4_batch(issues):
-    """按「维度 4 批量 P3/P4 表格化」规则分流，返回 (table_issues, card_issues)。
 
-    唯一判定入口：渲染与自检共用，避免同一规则在多处实现后漂移。
-    命中表格化时返回 (维度4的P3/P4问题, 其余问题)；未命中时返回 ([], 全部问题)。
+def split_scored_tiers(scored_issues):
+    """对计分设计问题执行主次金字塔视觉分层，返回 (core_card_issues, polish_table_issues)：
+    1. 若存在核心 P2/P3 主链路问题（flow 类 P2/P3），则把所有 P4 瑕疵与 root_cause='polish' 的微调项
+       自动收拢入紧凑「体验细节与文案打磨建议表」（避免 P4 小瑕疵占用巨幅双栏大图淹没核心 P2/P3 信号）；
+    2. 若本次完全没有核心 flow P2/P3（仅检出少量 P4/polish，且 <= 2 条），保留卡片呈现避免主区空白。
     """
-    batch, cards = [], []
-    for issue in issues:
-        is_dim4 = 4 in resolve_dimensions(issue)
-        sev = str(issue.get('severity', '')).lower()
-        if is_dim4 and sev in ('p3', 'p4'):
-            batch.append(issue)
+    core_cards, polish_compact = [], []
+    for issue in scored_issues:
+        sev = str(issue.get('severity') or 'p3').lower()
+        rc = root_cause_of(issue)
+        # 若该条携带答辩复议记录，为完整展示复议面板仍保留卡片；否则 P4 或 polish 类进紧凑优化表
+        if not issue.get('defense') and (sev == 'p4' or rc == 'polish'):
+            polish_compact.append(issue)
         else:
-            cards.append(issue)
+            core_cards.append(issue)
 
-    if len(batch) > 3:
-        return batch, cards
-    return [], list(issues)
+    if not core_cards and len(polish_compact) <= 2:
+        return list(scored_issues), []
+    return core_cards, polish_compact
 
-def build_dim4_table(issues):
-    """生成维度 4 完备性汇总表格 HTML（字段：页面、缺失类型、缺失描述）。"""
+
+def _build_thumb_trigger(issue, standalone=False, assets_dir=None):
+    """为紧凑表格行生成轻量截图预览触发按钮（点击唤起全局 Lightbox，不占大屏高度）。"""
+    img_url = _resolve_img_url(issue.get('img_file'), standalone=standalone, assets_dir=assets_dir)
+    if not img_url:
+        return ''
+    return (
+        f'<div class="compact-thumb-btn" data-src="{_esc(img_url)}" '
+        f'onclick="openLightbox(this.getAttribute(\'data-src\'))">'
+        f'🖼️ 查看现场截图</div>'
+    )
+
+
+def build_polish_table(issues, standalone=False, assets_dir=None):
+    """生成紧凑版「体验细节与文案打磨建议表」（收拢 P4 瑕疵与 polish 微调项，突出核心必改问题）。"""
     rows_html = []
     for idx, issue in enumerate(issues, 1):
-        page = issue.get('scenario_tag') or issue.get('page') or f"模块 {idx}"
-        missing_type = issue.get('missing_type') or issue.get('type')
-        if not missing_type:
-            title = issue.get('title', '')
-            missing_type = title.split('缺失')[0] + '缺失' if '缺失' in title else title
-            if len(missing_type) > 24:
-                missing_type = "全状态/交互完备性"
-
-        desc = issue.get('description', '')
-        sol = issue.get('solution', '')
-        desc_html = f"<p>{_esc(desc)}</p>"
-        if sol:
-            desc_html += f"<p style='margin-top: 6px; color: var(--accent-primary); font-size: 12px;'><strong>建议：</strong>{_esc(sol)}</p>"
-
-        sev = str(issue.get('severity') or 'p3').lower()
-        sev_badge = f"<span class='issue-tag tag-{sev}' style='margin-left: 6px;'>{_esc(sev.upper())}</span>"
-
+        page = issue.get('scenario_tag') or f'场景 {idx}'
+        sev = str(issue.get('severity') or 'p4').lower()
+        rc = root_cause_of(issue)
+        dim_label = issue.get('dimension_tag') or _dimension_label(issue)
+        thumb_btn = _build_thumb_trigger(issue, standalone=standalone, assets_dir=assets_dir)
         row = f"""                        <tr>
-                            <td style="width: 25%;">
+                            <td style="width: 22%;">
                                 <span class="dim4-page-badge">{_esc(page)}</span>
-                                {sev_badge}
+                                <span class="issue-tag tag-{sev}" style="margin-left: 6px;">{_esc(sev.upper())}</span>
+                                <div style="margin-top: 6px; font-size: 11px; color: var(--text-dim);">{_esc(dim_label)} · {_esc(ROOT_CAUSE_DISPLAY[rc])}</div>
+                                {thumb_btn}
                             </td>
-                            <td style="width: 25%;">
-                                <span class="dim4-type-badge">{_esc(missing_type)}</span>
+                            <td style="width: 38%;">
+                                <strong style="color: #fff; display: block; margin-bottom: 4px;">{_esc(issue.get('title'))}</strong>
+                                {_format_rich_text(issue.get('description'))}
                             </td>
-                            <td style="width: 50%;">
-                                {desc_html}
+                            <td style="width: 40%;">
+                                {_format_rich_text(issue.get('solution'))}
                             </td>
                         </tr>"""
         rows_html.append(row)
 
-    table_rows = '\n'.join(rows_html)
     return f"""
         <section class="dim4-table-section">
-            <h2>📋 维度 4：方案完备性检视缺失清单</h2>
-            <p class="dim4-table-desc">注：经源码与原型静态审查，以下问题均属于维度 4（P3/P4 级）完备性细节缺失项，已按规范统一汇总展示：</p>
+            <div class="tier-section-header tier-polish">
+                <h2>✨ 体验细节与文案打磨建议（{len(issues)} 项 · 紧凑视图）</h2>
+                <span class="tier-sub">低阻力体验微调项（P4 瑕疵 / 视觉文案一致性），建议在核心链路闭环后顺带收敛</span>
+            </div>
             <div class="dim4-table-wrapper">
-                <table class="dim4-completeness-table">
+                <table class="dim4-completeness-table polish-compact-table">
                     <thead>
                         <tr>
-                            <th>页面</th>
-                            <th>缺失类型</th>
-                            <th>缺失描述</th>
+                            <th>场景 / 等级</th>
+                            <th>细节现象说明</th>
+                            <th>具体优化建议（可直接采纳）</th>
                         </tr>
                     </thead>
                     <tbody>
-{table_rows}
+{chr(10).join(rows_html)}
                     </tbody>
                 </table>
             </div>
         </section>
 """
+
+
+def build_pending_definition_table(sample_issues, standalone=False, assets_dir=None):
+    """将非设计缺陷类事项（sample Mock 样本对齐 / demo_stub 原型静态桩 / tech_upgrade 技术升级建议）
+    统一渲染为底部紧凑可折叠汇总表，彻底取消大屏卡片刷屏。
+    """
+    rows_html = []
+    has_tech_upgrade = any(root_cause_of(i) == 'tech_upgrade' for i in sample_issues)
+    has_demo_items = any(root_cause_of(i) in ('sample', 'demo_stub') for i in sample_issues)
+    for idx, issue in enumerate(sample_issues, 1):
+        page = issue.get('scenario_tag') or f'模块 {idx}'
+        rc = root_cause_of(issue)
+        rc_badge = f'<span class="issue-tag {ROOT_CAUSE_CLASS[rc]}">{_esc(ROOT_CAUSE_DISPLAY[rc])}</span>'
+        thumb_btn = _build_thumb_trigger(issue, standalone=standalone, assets_dir=assets_dir)
+        defense = issue.get('defense')
+        defense_note = ''
+        if defense and defense.get('reviewer_verdict'):
+            defense_note = (
+                f'<div style="margin-top:6px; font-size:12px; color:var(--accent-info);">'
+                f'<strong>复议备注：</strong>{_esc(defense.get("reviewer_verdict"))}</div>'
+            )
+
+        row = f"""                        <tr>
+                            <td style="width: 6%; text-align: center; color: var(--text-dim); font-family: monospace;">#{idx}</td>
+                            <td style="width: 22%;">
+                                <span class="dim4-page-badge">{_esc(page)}</span>
+                                <div style="margin-top: 6px;">{rc_badge}</div>
+                                {thumb_btn}
+                            </td>
+                            <td style="width: 36%;">
+                                <strong style="color: #e6edf3; display: block; margin-bottom: 4px;">{_esc(issue.get('title'))}</strong>
+                                {_format_rich_text(issue.get('description'))}
+                            </td>
+                            <td style="width: 36%;">
+                                {_format_rich_text(issue.get('solution'))}
+                                {defense_note}
+                            </td>
+                        </tr>"""
+        rows_html.append(row)
+
+    if has_tech_upgrade and not has_demo_items:
+        sec_title = f'🛠️ 技术升级建议清单（共 {len(sample_issues)} 项 · 不计分 / 交研发评估决策）'
+        sec_hint = '点击可折叠/展开 · 供研发工程师评估技术收益与成本后决定'
+        sec_desc = (
+            '以下事项当前体验尚可接受，但底层技术存在更优雅的升级方案可进一步提升体验效果。'
+            '此类事项<b>不作为设计缺陷、不扣除体验评分、不计入上方三维问题数</b>，交由研发工程师分析后决定。'
+        )
+        col_obs = '现状与演进空间'
+        col_act = '技术升级建议（供研发评估）'
+    elif has_tech_upgrade:
+        sec_title = f'🗂️ 待定义、样本对齐与技术升级建议清单（共 {len(sample_issues)} 项 · 不计分 / 不计入设计缺陷）'
+        sec_hint = '点击可折叠/展开 · 供转正式研发对齐口径或评估技术演进'
+        sec_desc = (
+            '以下事项源于 Demo 环境的 Mock 样本未同源对齐、纯前端概念原型静态桩，或底层技术存在更优雅解法的技术升级建议。'
+            '此类事项<b>不属于设计缺陷、不扣除体验评分、不计入上方三维问题数</b>，收敛于此供产品与研发评估对齐。'
+        )
+        col_obs = '现状观察'
+        col_act = '待定义事项 / 研发评估建议'
+    else:
+        sec_title = f'🗂️ Demo 样本数据与原型待定义清单（共 {len(sample_issues)} 项 · 不计分 / 不计入设计缺陷）'
+        sec_hint = '点击可折叠/展开 · 供转正式研发或 PRD 定义时对齐核对'
+        sec_desc = (
+            '以下事项源于 Demo 环境的 Mock 示例数据未同源对齐，或纯前端概念原型尚未接入真实后端计算/持久化引擎（静态桩）。'
+            '此类事项<b>不属于 UX 设计方案缺陷、不扣除体验评分、不计入上方三维问题数</b>，仅收敛于此作为正式化阶段的待定义备忘清单。'
+        )
+        col_obs = 'Demo 现状观察'
+        col_act = '正式化阶段待定义 / 数据对齐事项'
+
+    open_attr = ' open' if len(sample_issues) <= 8 else ''
+    return f"""
+        <section class="sample-issue-section">
+            <details class="sample-details-box"{open_attr}>
+                <summary>
+                    <span>{sec_title}</span>
+                    <span class="sample-summary-hint">{sec_hint}</span>
+                </summary>
+                <p class="sample-section-desc">
+                    {sec_desc}
+                </p>
+                <div class="dim4-table-wrapper">
+                    <table class="dim4-completeness-table pending-definition-table">
+                        <thead>
+                            <tr>
+                                <th style="text-align: center;">#</th>
+                                <th>页面 / 归类</th>
+                                <th>{col_obs}</th>
+                                <th>{col_act}</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+{chr(10).join(rows_html)}
+                        </tbody>
+                    </table>
+                </div>
+            </details>
+        </section>"""
 
 def build_hypothesis_card(hyp, standalone=False, assets_dir=None, card_tpl=''):
     """渲染单条「待验证假设」卡片（不参与评分，单独成区）。"""
@@ -865,7 +1120,8 @@ def build_report(data, standalone=False, coverage_html='', assets_dir=None):
     with open(TEMPLATE_PATH, 'r', encoding='utf-8') as f:
         content = f.read()
 
-    # 替换基础占位符
+    # 替换基础占位符与编译器防伪指纹
+    content = content.replace('{{REPORT_GENERATOR_SIGNATURE}}', GENERATOR_SIGNATURE)
     content = content.replace('{{PROJECT_NAME}}', _esc(f'{project} 体验检视报告'))
     content = content.replace('{{SCENARIO}}', _esc(scenario))
     content = content.replace('{{PERSONA}}', _esc(persona))
@@ -887,18 +1143,21 @@ def build_report(data, standalone=False, coverage_html='', assets_dir=None):
         content = content.replace('{{SCORE_LABEL}}', '体验评分')
         content = content.replace('{{SCORE_DEFENSE_TAG}}', '')
     if sample_count:
+        has_tech_upgrade = any(root_cause_of(i) == 'tech_upgrade' for i in issues)
+        sub_label = f'建议/待定义 {sample_count} 项 · 不计分' if has_tech_upgrade else f'待定义/Mock {sample_count} 项 · 不计分'
         score_subs.append(
-            '<span class="initial-score-tag" title="样本数据类问题：照常记录，不计入体验评分">'
-            f'样本数据 {sample_count} 条 · 不计分</span>'
+            '<span class="initial-score-tag" style="text-decoration:none;" '
+            'title="Demo 样本对齐、原型待定义与技术升级建议项：已收拢至底部清单，不计入体验评分">'
+            f'{sub_label}</span>'
         )
     content = content.replace('{{SCORE_SUB_HTML}}', ''.join(score_subs))
     
     # 统计各维度的问题数（模块级 count_dim_issues：结构化解归属 + 排除答辩免责项）
     dim_issue_counts = count_dim_issues(issues)
 
-    # 替换 4 大维度定性结果占位符并做合法性校验
+    # 替换 3 大维度定性结果占位符并做合法性校验
     dimensions = data.get('dimensions', {})
-    for i in range(1, 5):
+    for i in VALID_DIM_IDS:
         dim_key = f'dim{i}'
         res_key = f'dim{i}_result'
         exp_key = f'dim{i}_explanation'
@@ -948,36 +1207,35 @@ def build_report(data, standalone=False, coverage_html='', assets_dir=None):
     conclusion_html = data.get('conclusion', '<p style="color: var(--text-dim);">未提供定性检视结论。</p>')
     content = content.replace('{{QUALITATIVE_CONCLUSION}}', conclusion_html)
 
-    # 生成问题列表 HTML：维度 4 批量 P3/P4 命中表格化（判定统一在 split_dim4_batch）
+    # 生成问题列表 HTML：三级金字塔视觉分层
+    # 第一层：核心必改设计问题（P2/P3 主链路卡片）
+    # 第二层：体验细节与文案打磨紧凑表（P4 / polish）
+    # 第三层：Demo 样本数据与原型待定义紧凑折叠表（sample / demo_stub，绝不大屏刷屏）
     scored_issues = [i for i in issues if not is_sample_issue(i)]
     sample_issues = [i for i in issues if is_sample_issue(i)]
 
-    dim4_p3p4_issues, card_issues = split_dim4_batch(scored_issues)
-    if dim4_p3p4_issues:
-        rendered_parts = []
-        if card_issues:
-            rendered_parts.append('\n'.join(
-                build_issue_card(issue, standalone=standalone, assets_dir=assets_dir)
-                for issue in card_issues))
-        rendered_parts.append(build_dim4_table(dim4_p3p4_issues))
-        issue_list_html = '\n'.join(rendered_parts)
-    else:
-        issue_list_html = '\n'.join(
+    core_cards, polish_compact = split_scored_tiers(scored_issues)
+    rendered_parts = []
+    if core_cards:
+        if polish_compact or sample_issues:
+            rendered_parts.append(f"""
+        <div class="tier-section-header">
+            <h2>🎯 核心交互与体验必改问题（{len(core_cards)} 项）</h2>
+            <span class="tier-sub">直接影响用户主任务闭环、高危防错或核心心智模型的高价值问题</span>
+        </div>""")
+        rendered_parts.append('\n'.join(
             build_issue_card(issue, standalone=standalone, assets_dir=assets_dir)
-            for issue in scored_issues)
-
+            for issue in core_cards))
+    if polish_compact:
+        rendered_parts.append(
+            build_polish_table(polish_compact, standalone=standalone, assets_dir=assets_dir)
+        )
     if sample_issues:
-        sample_cards = '\n'.join(
-            build_issue_card(issue, standalone=standalone, assets_dir=assets_dir)
-            for issue in sample_issues)
-        issue_list_html += f"""
-        <section class="sample-issue-section">
-            <div class="sample-section-head">
-                <h2>样本数据待对齐清单（{len(sample_issues)} 条 · 不计分）</h2>
-                <p>以下问题由 mock / 示例数据本身造成：把对象名与数值换成真实数据后即不再成立，因此<b>照常记录、不参与体验评分</b>，供数据侧与实现侧对齐时核对。</p>
-            </div>
-            {sample_cards}
-        </section>"""
+        rendered_parts.append(
+            build_pending_definition_table(sample_issues, standalone=standalone, assets_dir=assets_dir)
+        )
+
+    issue_list_html = '\n'.join(rendered_parts)
 
     # 注入问题列表
     start_ph = '<!-- ISSUE_LIST_START -->'
@@ -1025,11 +1283,7 @@ def build_report(data, standalone=False, coverage_html='', assets_dir=None):
 # ──────────────────────────────────────────────────────────────
 
 def self_check(html_content, issues, assets_dir=None, hypotheses=None):
-    """准出自检。返回 (检查项名, 是否通过, 说明) 列表；任一项 False 即阻止交付。
-
-    与旧实现的区别：截图不再只数 DOM 里的字符串出现次数（那样断链图也会通过），
-    而是先校验证据文件真实存在于 Reports/assets，再核对渲染数量是否对齐。
-    """
+    """准出自检。返回 (检查项名, 是否通过, 说明) 列表；任一项 False 即阻止交付。"""
     checks = []
 
     def declared(i):
@@ -1038,16 +1292,25 @@ def self_check(html_content, issues, assets_dir=None, hypotheses=None):
     def usable(i):
         return declared(i) and asset_exists(i.get('img_file'), assets_dir)
 
-    # 样本数据类单独成区（必渲染为卡片，不参与维度 4 批量表格化）
+    # ⓪ 编译器防伪指纹（杜绝 AI 绕过脚本手写野生 HTML）
+    has_sig = f'content="{GENERATOR_SIGNATURE}"' in html_content
+    checks.append((
+        '标准模板编译器指纹',
+        has_sig,
+        GENERATOR_SIGNATURE if has_sig else '缺失（疑似手工拼写 HTML，非 report_builder.py 编译产出）'
+    ))
+
     scored_issues = [i for i in issues if not is_sample_issue(i)]
     sample_issues = [i for i in issues if is_sample_issue(i)]
-    dim4_batch, card_issues = split_dim4_batch(scored_issues)
-    rendered = (card_issues if dim4_batch else list(scored_issues)) + sample_issues
-    # 待验证假设同样渲染截图（共用 issue-img-wrapper 样式），必须计入对齐校验
-    rendered += [h for h in (hypotheses or []) if isinstance(h, dict)]
+    core_cards, polish_compact = split_scored_tiers(scored_issues)
+
+    # 渲染为全尺寸双栏卡片的集合 = core_cards + 待验证假设
+    rendered_cards = list(core_cards) + [h for h in (hypotheses or []) if isinstance(h, dict)]
+    # 全部带证据声明的对象（含紧凑表内的缩略图预览）均须校验图片真实存在
+    all_checked_items = list(issues) + [h for h in (hypotheses or []) if isinstance(h, dict)]
 
     # ① 证据文件存在性（断链即失败）
-    missing = [str(i.get('img_file')) for i in rendered if declared(i) and not usable(i)]
+    missing = [str(i.get('img_file')) for i in all_checked_items if declared(i) and not usable(i)]
     checks.append((
         '截图证据文件存在',
         not missing,
@@ -1055,42 +1318,42 @@ def self_check(html_content, issues, assets_dir=None, hypotheses=None):
         else f'{len(missing)} 个引用文件缺失：{", ".join(missing[:5])}'
     ))
 
-    # ② 渲染对齐（真实图片数 / 占位图数 与数据一致）
-    expect_wrap = sum(1 for i in rendered if usable(i))
-    expect_ph = sum(1 for i in rendered if not usable(i))
+    # ② 核心卡片区截图渲染对齐（真实图片数 / 占位图数 与 core_cards + hypotheses 一致）
+    expect_wrap = sum(1 for i in rendered_cards if usable(i))
+    expect_ph = sum(1 for i in rendered_cards if not usable(i))
     wrap = html_content.count('class="issue-img-wrapper"')
     ph = html_content.count('class="issue-img-placeholder"')
     checks.append((
-        '截图渲染对齐',
+        '核心卡片截图渲染对齐',
         wrap == expect_wrap and ph == expect_ph,
         f'实图={wrap}/{expect_wrap} 占位图={ph}/{expect_ph}'
     ))
 
-    # ③ 维度 4 批量表格化
-    if dim4_batch:
-        has_table = 'class="dim4-completeness-table"' in html_content
+    # ③ Demo 样本数据与待定义清单紧凑表格化（确保未退化为大屏卡片）
+    if sample_issues:
+        has_pending_tbl = 'pending-definition-table' in html_content
         checks.append((
-            '维度 4 完备性汇总表格',
-            has_table,
-            f'已汇总展示 {len(dim4_batch)} 个 P3/P4 问题' if has_table else '表格缺失'
+            'Demo 待定义清单紧凑表格化',
+            has_pending_tbl,
+            f'已收拢 {len(sample_issues)} 项至紧凑待定义表' if has_pending_tbl else '表格缺失'
         ))
 
     # ④ 底部评分说明表
     has_rules = '体验评分与问题等级定性规则' in html_content
     checks.append(('底部评分表', has_rules, '存在' if has_rules else '缺失'))
 
-    # ⑤ 渲染完整性：不得残留未替换占位符
+    # ⑥ 渲染完整性：不得残留未替换占位符
     residue = sorted(set(re.findall(r'\{\{[A-Z0-9_]+\}\}', html_content)))
     checks.append(('无未替换占位符', not residue, '干净' if not residue else '残留：' + ', '.join(residue[:5])))
 
-    # ⑥ 答辩复议面板
-    defense_issues = [i for i in issues if i.get('defense')]
-    if defense_issues:
+    # ⑦ 答辩复议面板（仅统计保留在卡片区的复议项；收拢进待定义紧凑表的以行内复议备注呈现）
+    card_defense_issues = [i for i in core_cards if i.get('defense')]
+    if card_defense_issues:
         panel_count = html_content.count('class="defense-panel')
         checks.append((
             '答辩复议记录面板',
-            panel_count == len(defense_issues),
-            f'已渲染 {panel_count}/{len(defense_issues)} 个复议记录'
+            panel_count == len(card_defense_issues),
+            f'已渲染 {panel_count}/{len(card_defense_issues)} 个复议记录'
         ))
 
     return checks
@@ -1137,11 +1400,11 @@ if __name__ == '__main__':
     if not issues_path:
         print('Usage: python3 scripts/report_builder.py <issues_json_path> '
               '[--ledger <任务目录>] [--out-dir <任务目录>] [--slug NAME] '
-              '[--model 模型名] [--standalone-only] [--no-standalone] [--no-strict]')
+              '[--model 模型名] [--standalone-only] [--no-standalone]')
         print('Example: python3 scripts/report_builder.py '
-              'Reports/dem_20261030/issues.json --ledger Reports/dem_20261030')
-        print('说明：报告、截图、过程记录统一放在任务目录内；'
-              '不传 --ledger / --out-dir 时自动建 Reports/<项目>_<日期>/；'
+              'Reports/dem_20261030/issues.json --ledger Reports/dem_20261030 --model "Claude-4"')
+        print('说明：本脚本是生成 HTML 检视报告的唯一合法编译器（严禁手工编写 HTML）；'
+              '报告、截图、过程记录统一放在任务目录内；'
               '默认同时出标准版与单文件版，不需要单文件版时加 --no-standalone')
         print('Exit codes: 0 通过 / 1 参数或文件错误 / 2 数据校验失败 / '
               '3 准出自检失败 / 4 账本仍有未完成项')
@@ -1155,8 +1418,9 @@ if __name__ == '__main__':
     with open(issues_path, 'r', encoding='utf-8') as f:
         data = json.load(f)
 
-    # 任务目录：报告 / 截图 / 过程记录统一放一起（先算出来，校验截图路径要用）
-    project_slug = slug or str(data.get('project') or 'Review').replace(' ', '_').replace('/', '_')
+    # 任务目录：报告 / 截图 / 过程记录统一放一起（文件名安全清洗，消除跨模型命名差异）
+    raw_slug = slug or str(data.get('project') or 'Review')
+    project_slug = re.sub(r'[\\/:*?"<>|\s]+', '_', raw_slug).strip('_') or 'Review'
     date_tag = str(data.get('date') or datetime.now().strftime('%Y%m%d')).replace('-', '')
     task_dir = out_dir or ledger_dir or os.path.join(REPORTS_DIR, f'{project_slug}_{date_tag}')
     assets_dir = os.path.join(task_dir, 'assets')
@@ -1166,8 +1430,11 @@ if __name__ == '__main__':
     if collected:
         print(f'\n📦 已从历史 assets 收拢 {len(collected)} 张截图到任务目录：{task_dir}/assets/')
 
-    # 出报告前先过 schema 校验：带假分数/断链证据/矛盾结论的报告比不出报告更危险
-    errors, warnings = validate_dataset(data, assets_dir=assets_dir)
+    # 读取账本索引（用于 validate_dataset 的 evidence_ledger_id 实证绑定校验）
+    ledger_index = load_ledger_index(ledger_dir) if ledger_dir else None
+
+    # 出报告前先过 schema 校验：必须修复 issues.json 后重跑，严禁模型绕过脚本手写 HTML
+    errors, warnings = validate_dataset(data, assets_dir=assets_dir, ledger_index=ledger_index)
     if warnings:
         print('\n⚠️  数据校验告警（不阻断）：')
         for w in warnings:
@@ -1177,9 +1444,9 @@ if __name__ == '__main__':
         for e in errors:
             print(f'   - {e}')
         if strict:
-            print('\n（如确认要在不合规数据上出报告，可追加 --no-strict；此时报告会带明显缺陷）')
+            print('\n💡 修复指引：请根据上方具体字段报错修改 issues.json 后重新运行本脚本（严禁直接手写 HTML 绕过校验）。')
             sys.exit(2)
-        print('\n   --no-strict 已生效：继续生成（报告存在上述缺陷）。')
+        print('\n   [Debug] 非严格模式继续生成（报告存在上述缺陷）。')
 
     # 过程账本门禁：还有 pending 项就不许出报告（防止「看起来完整、其实没查完」）
     coverage_html = ''
@@ -1189,8 +1456,8 @@ if __name__ == '__main__':
             print(f'\n❌ 账本仍有 {len(pending_ids)} 项未完成，已拒绝出报告：')
             for pid in pending_ids[:20]:
                 print(f'   - {pid}')
-            print('\n请把每项改为 done（附证据）或 not_reachable（附原因码），'
-                  '或确认后在 --no-strict 下生成「覆盖不完整」的报告。')
+            print('\n💡 修复指引：请使用 `python3 scripts/ledger.py apply` 把上述条目更新为 '
+                  '`done`（附证据）或 `not_reachable`（附原因码）后重新运行本脚本。')
             if strict:
                 sys.exit(4)
 

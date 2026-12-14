@@ -38,15 +38,34 @@ import socket
 import struct
 import base64
 import shutil
+import plistlib
 import tempfile
 import argparse
 import platform
 import subprocess
+import urllib.parse
 import urllib.request
 import urllib.error
 
-# 会话状态与临时 profile 统一放在系统临时目录（跨环境可写，不污染项目与用户目录）
-RUNTIME_DIR = os.path.join(tempfile.gettempdir(), 'design_review_runner')
+# 会话状态与临时 profile 优先放在系统临时目录；若沙箱限制 /tmp 不可写，自动回退到项目 Reports/.runtime
+def _resolve_runtime_dir():
+    preferred = os.path.join(tempfile.gettempdir(), 'design_review_runner')
+    try:
+        os.makedirs(preferred, exist_ok=True)
+        probe_file = os.path.join(preferred, '.write_probe')
+        with open(probe_file, 'w', encoding='utf-8') as f:
+            f.write('ok')
+        os.remove(probe_file)
+        return preferred
+    except OSError:
+        fallback = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', 'Reports', '.runtime')
+        )
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
+RUNTIME_DIR = _resolve_runtime_dir()
 STATE_FILE = os.path.join(RUNTIME_DIR, 'browser_session.json')
 PROFILE_ROOT = os.path.join(RUNTIME_DIR, 'profiles')
 LOG_ROOT = os.path.join(RUNTIME_DIR, 'logs')
@@ -121,41 +140,149 @@ def _puppeteer_browser_candidates():
     return out
 
 
+def resolve_binary_path(raw_path):
+    """智能归一化用户或环境变量传入的浏览器路径：
+    1. 支持 ~ 展开与环境变量展开；
+    2. 支持 macOS .app 应用包目录（自动解析 Info.plist -> Contents/MacOS/<可执行文件>）；
+    3. 支持命令名（如 google-chrome / msedge）走 shutil.which 查找；
+    找不到可执行文件时返回 None。
+    """
+    if not raw_path:
+        return None
+    p = os.path.expandvars(os.path.expanduser(str(raw_path).strip()))
+    if not p:
+        return None
+
+    # macOS .app 应用包目录自动拆解到内部可执行文件，避免把目录当二进制 Popen 报 PermissionError
+    if os.path.isdir(p) and p.lower().endswith('.app'):
+        plist_path = os.path.join(p, 'Contents', 'Info.plist')
+        macos_dir = os.path.join(p, 'Contents', 'MacOS')
+        if os.path.isfile(plist_path):
+            try:
+                with open(plist_path, 'rb') as f:
+                    pl = plistlib.load(f)
+                exe_name = pl.get('CFBundleExecutable')
+                if exe_name:
+                    candidate = os.path.join(macos_dir, exe_name)
+                    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                        return os.path.abspath(candidate)
+            except Exception:
+                pass
+        if os.path.isdir(macos_dir):
+            try:
+                for name in sorted(os.listdir(macos_dir)):
+                    candidate = os.path.join(macos_dir, name)
+                    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                        return os.path.abspath(candidate)
+            except OSError:
+                pass
+        return None
+
+    if os.path.isfile(p):
+        return os.path.abspath(p)
+
+    # 允许用户只传二进制命令名（如 chromium / google-chrome / msedge）
+    which_hit = shutil.which(p)
+    if which_hit and os.path.isfile(which_hit):
+        return os.path.abspath(which_hit)
+    return None
+
+
+def _windows_registry_browsers():
+    """在 Windows 下通过注册表 App Paths 探测非默认盘符（如 D:\\）安装的浏览器。"""
+    if platform.system() != 'Windows':
+        return []
+    out = []
+    try:
+        import winreg
+    except ImportError:
+        return out
+    exe_names = (
+        'chrome.exe', 'msedge.exe', 'brave.exe', 'vivaldi.exe',
+        'chromium.exe', '360chrome.exe', '360se.exe', 'QQBrowser.exe',
+    )
+    roots = (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE)
+    for root in roots:
+        for exe in exe_names:
+            subkey = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\%s' % exe
+            try:
+                with winreg.OpenKey(root, subkey) as k:
+                    val, _ = winreg.QueryValueEx(k, '')
+                    if val and os.path.isfile(val):
+                        out.append(val)
+            except OSError:
+                continue
+    return out
+
+
 def detect_browsers():
     """返回本机已存在的可用浏览器二进制路径列表（按推荐优先级排序）。"""
     home = os.path.expanduser('~')
     system = platform.system()
     candidates = []
 
+    # 环境变量显式指定排最前（L0 环境变量级优先）
+    env_bin = os.environ.get('DR_BROWSER_BIN') or os.environ.get('CHROME_BIN')
+    if env_bin:
+        resolved_env = resolve_binary_path(env_bin)
+        if resolved_env:
+            candidates.append(resolved_env)
+
     if system == 'Darwin':
-        candidates += [
-            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-            '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-            '/Applications/Chromium.app/Contents/MacOS/Chromium',
-            '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+        app_Names = [
+            ('Google Chrome.app', 'Google Chrome'),
+            ('Google Chrome Canary.app', 'Google Chrome Canary'),
+            ('Microsoft Edge.app', 'Microsoft Edge'),
+            ('Chromium.app', 'Chromium'),
+            ('Brave Browser.app', 'Brave Browser'),
+            ('Arc.app', 'Arc'),
+            ('Vivaldi.app', 'Vivaldi'),
+            ('Thorium.app', 'Thorium'),
         ]
+        for app_root in ('/Applications', os.path.join(home, 'Applications')):
+            for bundle, exe in app_Names:
+                candidates.append(os.path.join(app_root, bundle, 'Contents', 'MacOS', exe))
+        for cmd in ('google-chrome', 'chromium', 'microsoft-edge', 'brave-browser'):
+            hit = shutil.which(cmd)
+            if hit:
+                candidates.append(hit)
     elif system == 'Windows':
+        candidates += _windows_registry_browsers()
         pf = os.environ.get('ProgramFiles', r'C:\Program Files')
         pf86 = os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')
         local = os.environ.get('LOCALAPPDATA', '')
-        candidates += [
-            os.path.join(pf, r'Google\Chrome\Application\chrome.exe'),
-            os.path.join(pf86, r'Google\Chrome\Application\chrome.exe'),
-            os.path.join(local, r'Google\Chrome\Application\chrome.exe'),
-            os.path.join(pf86, r'Microsoft\Edge\Application\msedge.exe'),
-            os.path.join(pf, r'Microsoft\Edge\Application\msedge.exe'),
+        rel_paths = [
+            r'Google\Chrome\Application\chrome.exe',
+            r'Google\Chrome SxS\Application\chrome.exe',
+            r'Microsoft\Edge\Application\msedge.exe',
+            r'BraveSoftware\Brave-Browser\Application\brave.exe',
+            r'Vivaldi\Application\vivaldi.exe',
+            r'Chromium\Application\chrome.exe',
         ]
+        for base in (pf, pf86, local):
+            if not base:
+                continue
+            for rel in rel_paths:
+                candidates.append(os.path.join(base, rel))
+        for cmd in ('chrome', 'chrome.exe', 'msedge', 'msedge.exe', 'brave', 'chromium'):
+            hit = shutil.which(cmd)
+            if hit:
+                candidates.append(hit)
     else:
         for name in ('google-chrome', 'google-chrome-stable', 'chromium',
-                     'chromium-browser', 'microsoft-edge', 'microsoft-edge-stable'):
-            for d in os.environ.get('PATH', '').split(os.pathsep):
-                p = os.path.join(d, name)
-                if os.path.exists(p):
-                    candidates.append(p)
+                     'chromium-browser', 'microsoft-edge', 'microsoft-edge-stable',
+                     'brave-browser', 'vivaldi', 'thorium-browser'):
+            hit = shutil.which(name)
+            if hit:
+                candidates.append(hit)
         candidates += [
-            '/usr/bin/google-chrome', '/usr/bin/chromium',
-            '/usr/bin/chromium-browser', '/snap/bin/chromium',
+            '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+            '/usr/bin/chromium', '/usr/bin/chromium-browser',
+            '/snap/bin/chromium',
+            '/var/lib/flatpak/exports/bin/com.google.Chrome',
+            '/var/lib/flatpak/exports/bin/org.chromium.Chromium',
+            os.path.join(home, '.local/share/flatpak/exports/bin/com.google.Chrome'),
+            os.path.join(home, '.local/share/flatpak/exports/bin/org.chromium.Chromium'),
         ]
 
     # Playwright / Puppeteer 缓存（用户机器上可能早已存在）
@@ -164,12 +291,12 @@ def detect_browsers():
 
     seen, result = set(), []
     for c in candidates:
-        c = os.path.abspath(c)
-        if c in seen:
+        resolved = resolve_binary_path(c)
+        if not resolved or resolved in seen:
             continue
-        if os.path.exists(c):
-            seen.add(c)
-            result.append(c)
+        if os.path.isfile(resolved):
+            seen.add(resolved)
+            result.append(resolved)
     return result
 
 
@@ -635,35 +762,119 @@ class CDPPage:
         return result
 
     def scroll(self, selector=None, dy=0, dx=0, scroll=True):
-        """真实滚轮滚动；给 selector 时先滚到该元素，再以元素中心为滚轮落点。"""
+        """真实滚轮滚动 + 嵌套滚动容器自动寻址。
+
+        B 端页面极少整页 window 滚动，90% 是抽屉主体（.el-drawer__body）、
+        弹窗表单或表格体（overflow-y: auto/scroll）内部滚动。
+        先派发真实 CDP mouseWheel，若落点所在的可滚动祖先未移动（或复合组件拦截了 wheel），
+        自动对最近的可滚动祖先执行 scrollBy 补偿，并回传真实容器的 scrollTop / scrollHeight / at_bottom。
+        """
         if selector:
             info = self.element_info(selector, scroll=scroll)
             x, y = info['cx'], info['cy']
         else:
             x = self.evaluate('return Math.floor(innerWidth / 2);')
             y = self.evaluate('return Math.floor(innerHeight / 2);')
+
+        before_raw = self.evaluate(_JS_SCROLL_TARGET_STATE % (int(x), int(y), _js_str(_normalize_selector(selector or ''))))
+        before_st = json.loads(before_raw) if isinstance(before_raw, str) else {}
+
         self.call('Input.dispatchMouseEvent', {
             'type': 'mouseWheel', 'x': int(x), 'y': int(y),
             'deltaX': int(dx), 'deltaY': int(dy),
         })
-        return {'op': 'scroll', 'selector': selector, 'point': [x, y],
-                'deltaX': dx, 'deltaY': dy,
-                'scrollY': self.evaluate('return Math.round(scrollY);')}
+        time.sleep(0.08)
 
-    def press_key(self, key):
-        """真实按键（Enter / Escape / Tab / Backspace 等），用于提交、关闭浮层与打断校验。"""
+        after_raw = self.evaluate(_JS_SCROLL_AFTER_AND_COMPENSATE % (
+            int(x), int(y), _js_str(_normalize_selector(selector or '')),
+            int(dx), int(dy),
+            int(before_st.get('scrollTop', 0)), int(before_st.get('scrollLeft', 0)),
+        ))
+        after_st = json.loads(after_raw) if isinstance(after_raw, str) else {}
+
+        return {
+            'op': 'scroll',
+            'selector': selector,
+            'point': [x, y],
+            'deltaX': dx,
+            'deltaY': dy,
+            'scrollY': self.evaluate('return Math.round(scrollY);'),
+            'container': after_st,
+        }
+
+    def select_option(self, selector, value=None, text=None, index=None, scroll=True):
+        """原生 <select> 下拉框真实选择并触发完整 input/change 事件链。
+
+        CDP 鼠标点击原生 <select> 会弹出 OS 原生系统菜单，DOM 无法捕获选项且二次坐标点击无效，
+        因此原生 <select> 必须通过标准 HTMLSelectElement 选项匹配 + 焦点与事件链驱动。
+        """
+        sel = _normalize_selector(selector)
+        info = self.element_info(sel, scroll=scroll)
+        raw = self.evaluate(_JS_SELECT_OPTION % (
+            _js_str(sel),
+            'null' if value is None else _js_str(value),
+            'null' if text is None else _js_str(text),
+            'null' if index is None else str(int(index)),
+        ))
+        res = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        if not res.get('ok'):
+            raise RuntimeError(res.get('error') or ('select 操作失败：%s' % sel))
+        out = _action_result(selector, info, 'select')
+        out.update({
+            'selected_value': res.get('value'),
+            'selected_text': res.get('text'),
+            'selected_index': res.get('index'),
+        })
+        return out
+
+    def press_key(self, key, modifiers=None):
+        """真实按键（支持 Enter / Escape / Tab / Backspace 及 Shift/Ctrl/Alt/Meta 组合修饰键）。"""
+        mod_mask = _parse_modifiers(modifiers)
         code, vk, text = _KEY_MAP.get(key, (key, 0, None))
-        payload = {'type': 'keyDown', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk,
-                   'nativeVirtualKeyCode': vk}
-        if text:
+        if len(str(key)) == 1 and key not in _KEY_MAP:
+            ch = str(key)
+            vk = ord(ch.upper())
+            code = ('Key' + ch.upper()) if ch.isalpha() else ch
+            text = ch if mod_mask in (0, 8) else None
+        payload = {
+            'type': 'keyDown', 'key': key, 'code': code,
+            'windowsVirtualKeyCode': vk, 'nativeVirtualKeyCode': vk,
+            'modifiers': mod_mask,
+        }
+        if text and not (mod_mask & ~8):  # 仅无修饰或仅 Shift 时发送字符文本
             payload['text'] = text
             payload['unmodifiedText'] = text
         self.call('Input.dispatchKeyEvent', payload)
         self.call('Input.dispatchKeyEvent', {
             'type': 'keyUp', 'key': key, 'code': code,
             'windowsVirtualKeyCode': vk, 'nativeVirtualKeyCode': vk,
+            'modifiers': mod_mask,
         })
-        return {'op': 'key', 'key': key}
+        res = {'op': 'key', 'key': key}
+        if mod_mask:
+            res['modifiers'] = modifiers
+        return res
+
+
+def _parse_modifiers(modifiers):
+    """解析 CDP Input 修饰键掩码：Alt=1, Ctrl=2, Meta/Cmd=4, Shift=8。"""
+    if not modifiers:
+        return 0
+    if isinstance(modifiers, int):
+        return modifiers
+    items = modifiers if isinstance(modifiers, (list, tuple, set)) else str(modifiers).replace('+', ',').split(',')
+    mask = 0
+    for m in items:
+        k = str(m).strip().lower()
+        if k in ('alt', 'option'):
+            mask |= 1
+        elif k in ('ctrl', 'control'):
+            mask |= 2
+        elif k in ('meta', 'cmd', 'command', 'win', 'super'):
+            mask |= 4
+        elif k == 'shift':
+            mask |= 8
+    return mask
 
 
 # CDP Input.dispatchKeyEvent 的常用键映射：key → (code, windowsVirtualKeyCode, text)
@@ -893,49 +1104,71 @@ def _cleanup_stale_profiles(keep_dir=None, max_age_sec=86400):
             continue
 
 
-def launch(binary=None, width=1440, height=900, dpr=1, headless=False, url='about:blank'):
-    """拉起浏览器（独立临时 profile + 随机 CDP 端口），返回 state。"""
-    state = _read_state()
-    if _is_alive(state):
-        return state, False  # 复用已有会话
+def _parse_cdp_endpoint(cdp_url):
+    """解析用户或环境变量指定的 CDP 端口 / HTTP 端点，统一返回 (host, port)。
+    支持写法：'9222' / '127.0.0.1:9222' / 'http://localhost:9222' / 'ws://127.0.0.1:9222/...'
+    """
+    if cdp_url is None:
+        return None
+    s = str(cdp_url).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return '127.0.0.1', int(s)
+    if '://' not in s:
+        s = 'http://' + s
+    parsed = urllib.parse.urlparse(s)
+    host = parsed.hostname or '127.0.0.1'
+    port = parsed.port
+    if not port:
+        raise ValueError('无效的 CDP 端点（缺少端口号）：%s' % cdp_url)
+    return host, int(port)
 
-    # 无图形显示环境的 Linux 自动启用 headless，避免无 DISPLAY 直接退出
-    if (not headless and platform.system() == 'Linux'
-            and not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY')):
-        headless = True
 
-    if binary and not os.path.exists(binary):
+def attach_existing_cdp(cdp_url, width=1440, height=900, dpr=1):
+    """附着到外部已启动的 CDP 浏览器实例（例如用户手动打开的 --remote-debugging-port=9222）。
+    注意：外部附着实例设置 attached=True，stop 时不会强杀用户的浏览器进程。
+    """
+    ep = _parse_cdp_endpoint(cdp_url)
+    if not ep:
+        raise LaunchError('CDP_ATTACH_INVALID', '未提供有效的 CDP 端口或 URL', {'cdp_url': cdp_url})
+    host, port = ep
+    try:
+        ver = _http_json('http://%s:%d/json/version' % (host, port), timeout=3)
+    except Exception as e:
         raise LaunchError(
-            'BROWSER_NOT_FOUND',
-            'BROWSER_NOT_FOUND：指定的浏览器二进制不存在：%s' % binary,
-            {'binary': binary},
+            'CDP_ATTACH_UNREACHABLE',
+            '无法连接到指定的外部 CDP 端点 %s:%d（%s）' % (host, port, e),
+            {'host': host, 'port': port, 'cause': str(e)},
         )
+    state = {
+        'pid': None,
+        'host': host,
+        'port': port,
+        'binary': 'ATTACHED(%s)' % (ver.get('Browser') or ('%s:%d' % (host, port))),
+        'profile': None,
+        'headless': False,
+        'attached': True,
+        'width': int(width),
+        'height': int(height),
+        'dpr': float(dpr),
+    }
+    _write_state(state)
+    return state
 
-    if not binary:
-        found = detect_browsers()
-        if not found:
-            raise LaunchError(
-                'NO_BROWSER_FOUND',
-                'NO_BROWSER_FOUND：本机未探测到任何可用的 Chromium 系浏览器二进制。'
-                '（不会尝试安装，请回落 IDE 内置浏览器）',
-                {'platform': platform.system()},
-            )
-        binary = found[0]
 
+def _spawn_browser_once(binary, width, height, dpr, headless, url):
+    """单次拉起浏览器进程并等待 CDP 就绪。"""
     port = _pick_free_port()
     profile_dir = os.path.join(PROFILE_ROOT, 'run-%d' % port)
     os.makedirs(profile_dir, exist_ok=True)
     _cleanup_stale_profiles(keep_dir=profile_dir)
-    # 浏览器 stderr 必须留证：丢进 DEVNULL 会让「沙箱禁 GUI」「回环被拦」「端口被占」
-    # 在超时后表现成同一条「端口未就绪」，降级原因只能靠猜。
     os.makedirs(LOG_ROOT, exist_ok=True)
     log_path = os.path.join(LOG_ROOT, 'chrome-%d.log' % port)
 
     args = [
         binary,
         '--remote-debugging-port=%d' % port,
-        # 独立 profile：既避免与用户正在使用的 Chrome 冲突，
-        # 也规避 Chrome 136+ 在默认 profile 下忽略调试端口的安全策略。
         '--user-data-dir=%s' % profile_dir,
         '--no-first-run',
         '--no-default-browser-check',
@@ -954,50 +1187,152 @@ def launch(binary=None, width=1440, height=900, dpr=1, headless=False, url='abou
         )
     try:
         _wait_for_cdp(port)
-    except Exception as e:  # 统一转成结构化诊断，再由 CLI 原样回传
+    except Exception as e:
         _explain_launch_failure(proc, port, binary, profile_dir, log_path, e)
 
-    state = {
-        'pid': proc.pid, 'port': port, 'binary': binary,
-        'profile': profile_dir, 'headless': headless,
-        # 视口随会话持久化：CDP 的 Emulation 覆盖只对单个连接有效，
-        # 必须记录下来，在每次 connect 时重放，否则截图尺寸会随浏览器边框漂移。
+    return {
+        'pid': proc.pid, 'host': '127.0.0.1', 'port': port, 'binary': binary,
+        'profile': profile_dir, 'headless': headless, 'attached': False,
         'width': int(width), 'height': int(height), 'dpr': float(dpr),
     }
+
+
+def launch(binary=None, width=1440, height=900, dpr=1, headless=False,
+           url='about:blank', cdp_url=None, fallback_auto=False):
+    """拉起或附着浏览器，返回 (state, started_new)。
+
+    支持能力：
+    1. L0 优先附着：传入 cdp_url（或环境变量 DR_CDP_URL）时优先附着外部浏览器；
+    2. L0 指定二进制：传入 binary（支持 .app 包目录自动解析）；若指定路径不可用且 fallback_auto=True，
+       记录 fallback_warning 并无缝回落本机自动探测列表；
+    3. 有头失败无头回退：在 macOS/Windows/受限终端下，若有头启动报 CHROME_EXITED，自动重试一次 --headless=new。
+    """
+    effective_cdp = cdp_url or os.environ.get('DR_CDP_URL')
+    state = _read_state()
+
+    # 若未显式要求换用新的 binary/cdp_url，优先复用存活会话
+    if _is_alive(state):
+        if not binary and not cdp_url:
+            return state, False
+        if cdp_url:
+            ep = _parse_cdp_endpoint(cdp_url)
+            if ep and state.get('port') == ep[1] and (state.get('host') or '127.0.0.1') == ep[0]:
+                return state, False
+        if binary:
+            resolved_req = resolve_binary_path(binary)
+            if resolved_req and state.get('binary') == resolved_req:
+                return state, False
+
+    fallback_warning = None
+
+    # 1. 优先尝试外部 CDP 端点附着
+    if effective_cdp:
+        try:
+            attached_state = attach_existing_cdp(effective_cdp, width=width, height=height, dpr=dpr)
+            return attached_state, True
+        except LaunchError as e:
+            if not fallback_auto:
+                raise
+            fallback_warning = '指定的 CDP 端点不可达（%s），已自动回退本机浏览器探测' % e
+
+    # 无图形显示环境的 Linux 自动启用 headless
+    if (not headless and platform.system() == 'Linux'
+            and not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY')):
+        headless = True
+
+    # 2. 解析用户显式指定的浏览器路径（含 .app 自动拆包）
+    resolved_binary = None
+    if binary:
+        resolved_binary = resolve_binary_path(binary)
+        if not resolved_binary:
+            if not fallback_auto:
+                raise LaunchError(
+                    'BROWSER_NOT_FOUND',
+                    'BROWSER_NOT_FOUND：指定的浏览器路径不存在或非可执行程序：%s' % binary,
+                    {'requested_binary': binary},
+                )
+            fallback_warning = '用户指定的浏览器路径未找到（%s），已自动回退至本机默认探测路径' % binary
+
+    if not resolved_binary:
+        found = detect_browsers()
+        if not found:
+            raise LaunchError(
+                'NO_BROWSER_FOUND',
+                'NO_BROWSER_FOUND：本机未探测到任何可用的 Chromium 系浏览器二进制。',
+                {'platform': platform.system(), 'fallback_warning': fallback_warning},
+            )
+        resolved_binary = found[0]
+
+    # 3. 拉起进程；若有头模式触发 CHROME_EXITED（常见于无 WindowServer / 远程会话），自动回退试一次 headless
+    headless_fallback_used = False
+    try:
+        state = _spawn_browser_once(resolved_binary, width, height, dpr, headless, url)
+    except LaunchError as first_err:
+        if not headless and first_err.code == 'CHROME_EXITED':
+            try:
+                state = _spawn_browser_once(resolved_binary, width, height, dpr, True, url)
+                headless_fallback_used = True
+            except LaunchError as second_err:
+                second_err.diag['headed_attempt_error'] = first_err.diag
+                raise second_err
+        else:
+            raise
+
+    if fallback_warning:
+        state['fallback_warning'] = fallback_warning
+    if headless_fallback_used:
+        state['headless_fallback'] = True
     _write_state(state)
     return state, True
 
 
-def _first_page_ws(port, create_url=None):
-    """取页面级 WebSocket 地址；必要时先新建一个空白页。"""
+def _list_page_targets(port, host='127.0.0.1'):
+    """获取当前浏览器实例的全部 page 类型标签页列表。"""
     try:
-        targets = _http_json('http://127.0.0.1:%d/json/list' % port)
+        targets = _http_json('http://%s:%d/json/list' % (host, port))
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise RuntimeError('无法获取页面列表：%s' % e)
-    pages = [t for t in targets if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')]
+    return [t for t in targets if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')]
+
+
+def _select_page_ws(port, host='127.0.0.1', target_id=None, create_url=None):
+    """选取活跃标签页的 WebSocket 地址（优先会话记录的 active_target_id，必要时自动新建页签）。"""
+    pages = _list_page_targets(port, host=host)
     if not pages:
-        # 新版 Chrome 要求 /json/new 用 PUT
         target_url = create_url or 'about:blank'
         for method in ('PUT', 'GET'):
             try:
-                _http_json('http://127.0.0.1:%d/json/new?%s' % (port, target_url), method=method)
+                _http_json('http://%s:%d/json/new?%s' % (host, port, target_url), method=method)
                 break
             except (urllib.error.URLError, OSError, ValueError):
                 continue
-        time.sleep(1.0)
-        targets = _http_json('http://127.0.0.1:%d/json/list' % port)
-        pages = [t for t in targets if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')]
+        time.sleep(0.8)
+        pages = _list_page_targets(port, host=host)
     if not pages:
         raise RuntimeError('未找到可用的页面目标')
-    return pages[0]['webSocketDebuggerUrl']
+    if target_id:
+        for p in pages:
+            if p.get('id') == target_id:
+                return p['webSocketDebuggerUrl'], p.get('id')
+    return pages[0]['webSocketDebuggerUrl'], pages[0].get('id')
 
 
 def connect(state=None, apply_viewport=True):
-    """连接到已有会话；默认自动重放会话记录的视口，并开启焦点模拟保证后台窗口交互稳定。"""
+    """连接到已有会话；默认重放视口、保持当前活跃标签页并开启焦点模拟。"""
     state = state or _read_state()
     if not _is_alive(state):
         raise RuntimeError('NO_SESSION：当前没有运行中的走查浏览器会话，请先执行 launch/probe')
-    page = CDPPage(_first_page_ws(state['port']))
+    host = state.get('host') or '127.0.0.1'
+    ws_url, active_id = _select_page_ws(
+        state['port'], host=host, target_id=state.get('active_target_id')
+    )
+    if active_id and state.get('active_target_id') != active_id:
+        state['active_target_id'] = active_id
+        _write_state(state)
+    page = CDPPage(ws_url)
+    page._cdp_host = host
+    page._cdp_port = state['port']
+    page._target_id = active_id
     try:
         page.call('Emulation.setFocusEmulationEnabled', {'enabled': True}, timeout=5)
     except (RuntimeError, TimeoutError):
@@ -1016,15 +1351,28 @@ def _emit(obj):
 
 
 def cmd_detect(args):
+    specified_res = None
+    if getattr(args, 'binary', None):
+        resolved = resolve_binary_path(args.binary)
+        specified_res = {
+            'requested': args.binary,
+            'resolved': resolved,
+            'available': bool(resolved),
+        }
     found = detect_browsers()
-    _emit({
+    if specified_res and specified_res['resolved'] and specified_res['resolved'] not in found:
+        found = [specified_res['resolved']] + found
+    payload = {
         'platform': platform.system(),
         'found': found,
         'count': len(found),
         'verdict': 'L1_AVAILABLE' if found else 'L1_UNAVAILABLE',
         'note': ('可直接拉起独立浏览器窗口' if found
-                 else '未探测到浏览器二进制，不会尝试安装，请回落 IDE 内置浏览器'),
-    })
+                 else '未探测到浏览器二进制，请继续检查其他浏览器通道'),
+    }
+    if specified_res:
+        payload['specified_binary'] = specified_res
+    _emit(payload)
     return 0 if found else 1
 
 
@@ -1032,22 +1380,30 @@ def cmd_probe(args):
     state, started = launch(
         binary=args.binary, width=args.width, height=args.height,
         dpr=args.dpr, headless=args.headless, url=args.url,
+        cdp_url=args.cdp_url, fallback_auto=args.fallback_auto,
     )
     page = connect(state)
     page.set_viewport(args.width, args.height, args.dpr)
-    page.navigate(args.url)
+    if args.url and args.url != 'about:blank':
+        page.navigate(args.url)
     info = json.loads(page.evaluate(
         "return JSON.stringify({iw:innerWidth,ih:innerHeight,dpr:devicePixelRatio,"
         "url:location.href,title:document.title})"
     ))
-    _emit({
+    payload = {
         'status': 'ok',
         'reused_existing': not started,
+        'attached': bool(state.get('attached')),
+        'headless': bool(state.get('headless')),
+        'headless_fallback': bool(state.get('headless_fallback')),
         'binary': state['binary'],
         'cdp_port': state['port'],
         'viewport': info,
         'verdict': ('VIEWPORT_OK' if info['iw'] >= 1280 else 'VIEWPORT_LIMITED'),
-    })
+    }
+    if state.get('fallback_warning'):
+        payload['fallback_warning'] = state['fallback_warning']
+    _emit(payload)
     return 0
 
 
@@ -1089,18 +1445,22 @@ def cmd_shot(args):
 
 
 def _stop_session():
-    """关闭当前会话进程树并清理状态与临时 profile。"""
+    """关闭当前会话进程树并清理状态与临时 profile（若为外部附着实例则仅解除会话文件，不杀用户进程）。"""
     state = _read_state()
     if not state:
         return None
-    try:
-        if platform.system() == 'Windows':
-            subprocess.run(['taskkill', '/PID', str(state['pid']), '/T', '/F'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            os.kill(state['pid'], 15)
-    except (OSError, ProcessLookupError):
-        pass
+    if state.get('attached'):
+        _clear_state()
+        return 'DETACHED_EXTERNAL(%s:%s)' % (state.get('host', '127.0.0.1'), state.get('port'))
+    if state.get('pid'):
+        try:
+            if platform.system() == 'Windows':
+                subprocess.run(['taskkill', '/PID', str(state['pid']), '/T', '/F'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                os.kill(state['pid'], 15)
+        except (OSError, ProcessLookupError):
+            pass
     _clear_state()
     prof = state.get('profile')
     if prof and os.path.abspath(prof).startswith(os.path.abspath(PROFILE_ROOT) + os.sep):
@@ -1247,27 +1607,291 @@ const cs = getComputedStyle(e);
 return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
 """
 
+_JS_SCROLL_TARGET_STATE = """
+function __findScrollable(x, y, sel) {
+  let el = sel ? document.querySelector(sel) : document.elementFromPoint(x, y);
+  while (el && el !== document.body && el !== document.documentElement) {
+    const cs = getComputedStyle(el);
+    const canY = (el.scrollHeight > el.clientHeight + 2) && /(auto|scroll|overlay)/.test(cs.overflowY);
+    const canX = (el.scrollWidth > el.clientWidth + 2) && /(auto|scroll|overlay)/.test(cs.overflowX);
+    if (canY || canX) return el;
+    el = el.parentElement;
+  }
+  return document.scrollingElement || document.documentElement;
+}
+const c = __findScrollable(%d, %d, %s);
+return JSON.stringify({
+  tag: c ? c.tagName.toLowerCase() : 'document',
+  cls: c ? String(c.className || '').slice(0, 60) : '',
+  scrollTop: c ? Math.round(c.scrollTop) : 0,
+  scrollLeft: c ? Math.round(c.scrollLeft) : 0,
+  scrollHeight: c ? Math.round(c.scrollHeight) : 0,
+  clientHeight: c ? Math.round(c.clientHeight) : 0
+});
+"""
 
-def _run_ops(page, ops):
-    """在单个会话内顺序执行操作序列，返回结果字典。
+_JS_SCROLL_AFTER_AND_COMPENSATE = """
+function __findScrollable(x, y, sel) {
+  let el = sel ? document.querySelector(sel) : document.elementFromPoint(x, y);
+  while (el && el !== document.body && el !== document.documentElement) {
+    const cs = getComputedStyle(el);
+    const canY = (el.scrollHeight > el.clientHeight + 2) && /(auto|scroll|overlay)/.test(cs.overflowY);
+    const canX = (el.scrollWidth > el.clientWidth + 2) && /(auto|scroll|overlay)/.test(cs.overflowX);
+    if (canY || canX) return el;
+    el = el.parentElement;
+  }
+  return document.scrollingElement || document.documentElement;
+}
+const x = %d, y = %d, sel = %s, dx = %d, dy = %d, prevTop = %d, prevLeft = %d;
+const c = __findScrollable(x, y, sel);
+let fallback = false;
+if (c) {
+  const movedY = Math.abs(c.scrollTop - prevTop) > 1;
+  const movedX = Math.abs(c.scrollLeft - prevLeft) > 1;
+  if ((dy !== 0 && !movedY) || (dx !== 0 && !movedX)) {
+    c.scrollBy(dx, dy);
+    c.dispatchEvent(new Event('scroll', {bubbles: true}));
+    fallback = true;
+  }
+}
+const st = c ? Math.round(c.scrollTop) : 0;
+const sl = c ? Math.round(c.scrollLeft) : 0;
+const sh = c ? Math.round(c.scrollHeight) : 0;
+const ch = c ? Math.round(c.clientHeight) : 0;
+return JSON.stringify({
+  tag: c ? c.tagName.toLowerCase() : 'document',
+  cls: c ? String(c.className || '').slice(0, 60) : '',
+  scrollTop: st,
+  scrollLeft: sl,
+  scrollHeight: sh,
+  clientHeight: ch,
+  moved_dy: st - prevTop,
+  moved_dx: sl - prevLeft,
+  at_bottom: (st + ch) >= (sh - 2),
+  compensated: fallback
+});
+"""
+
+_JS_SELECT_OPTION = """
+const sel = %s, wantVal = %s, wantText = %s, wantIdx = %s;
+const el = document.querySelector(sel);
+if (!el) return JSON.stringify({ok: false, error: '元素未找到：' + sel});
+if (el.tagName !== 'SELECT') {
+  return JSON.stringify({ok: false, error: '目标元素不是原生 <select>（实为 <' + el.tagName.toLowerCase() + '>），自定义下拉组件请用 click 展开后点选选项'});
+}
+const opts = Array.from(el.options || []);
+let target = null;
+if (wantIdx !== null && wantIdx >= 0 && wantIdx < opts.length) {
+  target = opts[wantIdx];
+} else if (wantVal !== null) {
+  target = opts.find(o => o.value === String(wantVal));
+}
+if (!target && wantText !== null) {
+  const t = String(wantText).trim();
+  target = opts.find(o => (o.text || '').trim() === t) || opts.find(o => (o.text || '').includes(t));
+}
+if (!target) {
+  return JSON.stringify({ok: false, error: '未匹配到 <select> 选项，当前可选项：' + opts.map(o => o.text.trim() + '(' + o.value + ')').slice(0, 12).join(', ')});
+}
+if (target.disabled || el.disabled) {
+  return JSON.stringify({ok: false, error: '目标 <select> 或选项处于 disabled 禁用状态'});
+}
+el.focus();
+el.selectedIndex = target.index;
+el.value = target.value;
+el.dispatchEvent(new Event('input', {bubbles: true}));
+el.dispatchEvent(new Event('change', {bubbles: true}));
+return JSON.stringify({ok: true, value: target.value, text: (target.text || '').trim(), index: target.index});
+"""
+
+_JS_SNAPSHOT_FOR_EFFECT = """
+const vis = e => {
+  const r = e.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
+  const cs = getComputedStyle(e);
+  return parseFloat(cs.opacity || '1') > 0.05 && cs.visibility !== 'hidden' && cs.display !== 'none';
+};
+const texts = [];
+document.querySelectorAll('body *').forEach(e => {
+  if (!vis(e)) return;
+  const t = (e.innerText || '').trim().replace(/\\s+/g, ' ');
+  if (t && t.length <= 300) texts.push(t);
+});
+return JSON.stringify({
+  url: location.href,
+  texts: Array.from(new Set(texts)).slice(0, 600)
+});
+"""
+
+_JS_EFFECT_AFTER = """
+const before = %s;
+const beforeSet = new Set(before.texts || []);
+const vis = e => {
+  const r = e.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
+  const cs = getComputedStyle(e);
+  return parseFloat(cs.opacity || '1') > 0.05 && cs.visibility !== 'hidden' && cs.display !== 'none';
+};
+const norm = s => (s || '').trim().replace(/\\s+/g, ' ');
+
+// 1. 瞬态反馈 / 弹窗 / 抽屉 / 下拉菜单新增可见内容
+const overlays = [];
+const overlaySel = (
+  '[role=dialog],[role=alertdialog],[role=alert],[role=status],[role=listbox],[role=menu],'
+  + '[class*=modal],[class*=dialog],[class*=drawer],[class*=toast],[class*=message],'
+  + '[class*=notification],[class*=notice],[class*=dropdown],[class*=popover],[class*=confirm]'
+);
+document.querySelectorAll(overlaySel).forEach(e => {
+  if (!vis(e)) return;
+  const t = norm(e.innerText);
+  if (t && t.length <= 240 && !beforeSet.has(t) && !overlays.includes(t)) {
+    overlays.push(t);
+  }
+});
+
+// 2. 表单字段级红字校验/错误提示新增文本
+const errors = [];
+document.querySelectorAll('[class*=error],[class*=invalid],[class*=explain],[aria-invalid=true]').forEach(e => {
+  if (!vis(e)) return;
+  const t = norm(e.innerText);
+  if (t && t.length <= 160 && !beforeSet.has(t) && !errors.includes(t)) {
+    errors.push(t);
+  }
+});
+
+// 3. 通用页面新增可见短文本（兜底捕获不带标准类名的 Tailwind/Alpine 自定义提示或状态变化）
+const newTexts = [];
+const candNodes = [];
+document.querySelectorAll('body *').forEach(e => {
+  if (!vis(e)) return;
+  const t = norm(e.innerText);
+  if (t && t.length <= 180 && !beforeSet.has(t)) candNodes.push({el: e, text: t});
+});
+candNodes.forEach(item => {
+  const hasChild = candNodes.some(o => o.el !== item.el && item.el.contains(o.el) && o.text === item.text);
+  if (!hasChild && !newTexts.includes(item.text) && newTexts.length < 8) {
+    newTexts.push(item.text);
+  }
+});
+
+const ae = document.activeElement;
+const focusInfo = (ae && ae !== document.body)
+  ? (ae.tagName.toLowerCase() + (ae.id ? '#' + ae.id : '') + (ae.getAttribute('placeholder') ? '[' + ae.getAttribute('placeholder').slice(0, 20) + ']' : ''))
+  : 'body';
+
+return JSON.stringify({
+  url_changed: location.href !== before.url,
+  current_url: location.href,
+  new_overlays: overlays.slice(0, 5),
+  validation_errors: errors.slice(0, 5),
+  new_texts: newTexts.slice(0, 6),
+  active_element: focusInfo
+});
+"""
+
+
+def _capture_before_effect(page):
+    """采集交互前的页面快照（URL、可见文本集合、当前页签集合）。"""
+    snap = {'url': '', 'texts': []}
+    try:
+        raw = page.evaluate(_JS_SNAPSHOT_FOR_EFFECT)
+        if isinstance(raw, str):
+            snap = json.loads(raw)
+    except Exception:
+        pass
+    tab_ids = set()
+    if getattr(page, '_cdp_port', None):
+        try:
+            tabs = _list_page_targets(page._cdp_port, host=getattr(page, '_cdp_host', '127.0.0.1'))
+            tab_ids = {t.get('id') for t in tabs if t.get('id')}
+        except Exception:
+            pass
+    return snap, tab_ids
+
+
+def _observe_after_effect(page, before_snap, before_tabs, settle_ms=180, auto_follow_tab=True):
+    """交互动作后的「真人眼部感知」闭环：
+    1. 检测是否打开了新标签页（target=_blank / window.open），若开启 auto_follow_tab 则自动切过去；
+    2. 采集动作后 URL 变化、一闪而过的 Toast/弹窗/抽屉文本、新增表单校验报错与当前焦点。
+    返回 (page, effect_dict) —— 若发生了新标签页切换，返回的新 page 即指向新标签页。
+    """
+    if settle_ms and settle_ms > 0:
+        time.sleep(settle_ms / 1000.0)
+
+    effect = {}
+    new_tab_info = None
+    port = getattr(page, '_cdp_port', None)
+    host = getattr(page, '_cdp_host', '127.0.0.1')
+    if port and before_tabs:
+        try:
+            tabs = _list_page_targets(port, host=host)
+            added = [t for t in tabs if t.get('id') and t.get('id') not in before_tabs]
+            if added:
+                newest = added[0]
+                new_tab_info = {
+                    'id': newest.get('id'),
+                    'url': newest.get('url', ''),
+                    'title': newest.get('title', ''),
+                    'followed': bool(auto_follow_tab),
+                }
+                if auto_follow_tab and newest.get('webSocketDebuggerUrl'):
+                    state = _read_state() or {}
+                    state['active_target_id'] = newest['id']
+                    _write_state(state)
+                    old_vp = page._viewport
+                    try:
+                        page.ws.close()
+                    except Exception:
+                        pass
+                    new_page = CDPPage(newest['webSocketDebuggerUrl'])
+                    new_page._cdp_host = host
+                    new_page._cdp_port = port
+                    new_page._target_id = newest['id']
+                    new_page.enable_diagnostics()
+                    try:
+                        new_page.call('Emulation.setFocusEmulationEnabled', {'enabled': True}, timeout=5)
+                    except Exception:
+                        pass
+                    if old_vp:
+                        new_page.set_viewport(old_vp[0], old_vp[1], old_vp[2], old_vp[3])
+                    page = new_page
+                    time.sleep(0.35)  # 给新开页签一点首帧渲染时间
+        except Exception:
+            pass
+
+    try:
+        raw = page.evaluate(_JS_EFFECT_AFTER % json.dumps(before_snap, ensure_ascii=False))
+        if isinstance(raw, str):
+            effect = json.loads(raw)
+    except Exception:
+        effect = {}
+
+    if new_tab_info:
+        effect['new_tab_opened'] = new_tab_info
+    return page, effect
+
+
+def _run_ops(page, ops, stop_on_error=False):
+    """在单个会话内顺序执行操作序列，返回 (page, results)。
 
     支持的操作：
       {"op":"setviewport","width":1440,"height":900,"dpr":2}
       {"op":"navigate","url":"https://...","wait":1.5}
-      {"op":"click","selector":"css:.filter-btn"}            # 真实鼠标点击，回传命中检测
-      {"op":"hover","selector":"css:.row-3"}                  # 真实 mouseMoved，触发 :hover
-      {"op":"type","selector":"css:#kw","text":"刘洋","clear":true}   # 真实点击聚焦 + insertText
-      {"op":"scroll","selector":"css:.table-body","dy":600}   # 真实滚轮
-      {"op":"key","key":"Enter"}                              # 真实按键
-      {"op":"eval","script":"return ...","name":"结果键名"}    # 兜底：仅用于取值/构造特殊态
-      {"op":"find","text":"加速配置","exact":true}          # 按文本定位可见元素，回传唯一路径/矩形/命中
-      {"op":"waitfor","selector":"css:.x","text":"就绪文案","timeout":30}  # 轮询到可见再继续，替代盲等
+      {"op":"click","selector":"css:.filter-btn"}                        # 真实鼠标点击 + 遮挡命中 + 动作后 effect 差分
+      {"op":"hover","selector":"css:.row-3"}                             # 真实 mouseMoved + 解释浮层差分
+      {"op":"type","selector":"css:#kw","text":"刘洋","clear":true}      # 真实点击聚焦 + insertText + effect 差分
+      {"op":"select","selector":"css:select#env","text":"生产环境"}      # 原生 <select> 选择并派发事件 + effect 差分
+      {"op":"scroll","selector":"css:.drawer-body","dy":600}             # 真实滚轮 + 嵌套滚动容器自动寻址
+      {"op":"key","key":"Tab","modifiers":["Shift"]}                     # 真实按键（支持修饰键）+ effect 差分
+      {"op":"list_tabs"}                                                 # 列出当前全部打开的标签页
+      {"op":"switch_tab","index":0} / {"op":"switch_tab","url_contains":"detail"} # 切换活跃标签页
+      {"op":"eval","script":"return ...","name":"结果键名"}               # 仅用于取值/构造特殊态
+      {"op":"find","text":"加速配置","exact":true}                       # 按文本定位可见元素
+      {"op":"waitfor","selector":"css:.x","text":"就绪文案","timeout":30}
       {"op":"shot","out":"Reports/assets/x.png","full_page":false}
       {"op":"wait","seconds":1.0}
 
-    单个操作失败不会中断整段序列（否则一次误点会毁掉全部取证），
-    失败项统一记入 results['errors']，页面未就绪记入 results['warnings']，
-    由走查方决定是否降级/熔断。
+    stop_on_error=True 时（推荐短步交互探索开启），单步报错立即停在当前现场，防止后续动作在错误页面盲跑。
     """
     results = {}
     page.enable_diagnostics()
@@ -1287,27 +1911,30 @@ def _run_ops(page, ops):
                 if not ready:
                     results.setdefault('warnings', []).append({
                         'index': idx, 'op': 'navigate', 'url': item['url'],
-                        'note': '超时内未达到 readyState=complete，截图可能空白/半渲染，需人工确认',
+                        'note': '超时内未达到 readyState=complete，截图可能空白/半渲染，需确认',
                     })
             elif op == 'click':
-                results.setdefault('actions', []).append(
-                    page.click(item['selector'],
-                               button=item.get('button', 'left'),
-                               click_count=item.get('click_count', 1),
-                               scroll=item.get('scroll', True))
+                before_snap, before_tabs = _capture_before_effect(page)
+                res = page.click(item['selector'],
+                                 button=item.get('button', 'left'),
+                                 click_count=item.get('click_count', 1),
+                                 scroll=item.get('scroll', True))
+                page, eff = _observe_after_effect(
+                    page, before_snap, before_tabs,
+                    settle_ms=item.get('settle_ms', 180),
+                    auto_follow_tab=item.get('follow_new_tab', True),
                 )
+                res['effect'] = eff
+                results.setdefault('actions', []).append(res)
             elif op == 'hover':
-                # 悬停前先采一次可见文本快照，用于 hover 后差分捕获任意框架/自定义浮层
                 try:
                     before_texts = json.loads(page.evaluate(_JS_VISIBLE_TEXTS))
                 except Exception:
                     before_texts = []
                 res = page.hover(item['selector'], scroll=item.get('scroll', True))
-                # 等待 Tooltip 悬停延迟与淡入动画完成（AntD/Element/Arco 常见 100~300ms）
                 wait_ms = item.get('wait_ms', 350)
                 if wait_ms and wait_ms > 0:
                     time.sleep(wait_ms / 1000.0)
-                # 悬停即取解释浮层：差分新增文本 + 常见浮层选择器 + 原生 title/ARIA/伪元素提示
                 try:
                     sel = _normalize_selector(item['selector'])
                     js = _JS_TOOLTIP_AFTER % (json.dumps(before_texts, ensure_ascii=False), _js_str(sel))
@@ -1316,16 +1943,97 @@ def _run_ops(page, ops):
                     res['tooltip_text'] = []
                 results.setdefault('actions', []).append(res)
             elif op == 'type':
-                results.setdefault('actions', []).append(
-                    page.type_text(item['selector'], item.get('text', ''),
-                                   clear=item.get('clear', False),
-                                   scroll=item.get('scroll', True))
+                before_snap, before_tabs = _capture_before_effect(page)
+                res = page.type_text(item['selector'], item.get('text', ''),
+                                     clear=item.get('clear', False),
+                                     scroll=item.get('scroll', True))
+                page, eff = _observe_after_effect(
+                    page, before_snap, before_tabs,
+                    settle_ms=item.get('settle_ms', 150),
+                    auto_follow_tab=False,
                 )
+                res['effect'] = eff
+                results.setdefault('actions', []).append(res)
+            elif op == 'select':
+                before_snap, before_tabs = _capture_before_effect(page)
+                res = page.select_option(item['selector'],
+                                         value=item.get('value'),
+                                         text=item.get('text'),
+                                         index=item.get('index'),
+                                         scroll=item.get('scroll', True))
+                page, eff = _observe_after_effect(
+                    page, before_snap, before_tabs,
+                    settle_ms=item.get('settle_ms', 150),
+                    auto_follow_tab=False,
+                )
+                res['effect'] = eff
+                results.setdefault('actions', []).append(res)
             elif op == 'scroll':
                 results.setdefault('actions', []).append(
                     page.scroll(selector=item.get('selector'),
                                 dy=item.get('dy', 0), dx=item.get('dx', 0))
                 )
+            elif op == 'list_tabs':
+                port = getattr(page, '_cdp_port', None)
+                host = getattr(page, '_cdp_host', '127.0.0.1')
+                tabs = _list_page_targets(port, host=host) if port else []
+                results[item.get('name') or ('tabs_%d' % idx)] = [
+                    {
+                        'index': i,
+                        'id': t.get('id'),
+                        'title': t.get('title', ''),
+                        'url': t.get('url', ''),
+                        'active': t.get('id') == getattr(page, '_target_id', None),
+                    }
+                    for i, t in enumerate(tabs)
+                ]
+            elif op == 'switch_tab':
+                port = getattr(page, '_cdp_port', None)
+                host = getattr(page, '_cdp_host', '127.0.0.1')
+                if not port:
+                    raise RuntimeError('当前连接不支持多标签页切换')
+                tabs = _list_page_targets(port, host=host)
+                chosen = None
+                if 'target_id' in item:
+                    chosen = next((t for t in tabs if t.get('id') == item['target_id']), None)
+                elif 'index' in item:
+                    ti = int(item['index'])
+                    if 0 <= ti < len(tabs):
+                        chosen = tabs[ti]
+                elif 'url_contains' in item:
+                    kw = str(item['url_contains'])
+                    chosen = next((t for t in tabs if kw in (t.get('url') or '')), None)
+                elif 'title_contains' in item:
+                    kw = str(item['title_contains'])
+                    chosen = next((t for t in tabs if kw in (t.get('title') or '')), None)
+                if not chosen:
+                    raise RuntimeError('未找到匹配的标签页（当前共 %d 个页签）' % len(tabs))
+                state = _read_state() or {}
+                state['active_target_id'] = chosen['id']
+                _write_state(state)
+                old_vp = page._viewport
+                try:
+                    page.ws.close()
+                except Exception:
+                    pass
+                new_page = CDPPage(chosen['webSocketDebuggerUrl'])
+                new_page._cdp_host = host
+                new_page._cdp_port = port
+                new_page._target_id = chosen['id']
+                new_page.enable_diagnostics()
+                try:
+                    new_page.call('Emulation.setFocusEmulationEnabled', {'enabled': True}, timeout=5)
+                except Exception:
+                    pass
+                if old_vp:
+                    new_page.set_viewport(old_vp[0], old_vp[1], old_vp[2], old_vp[3])
+                page = new_page
+                results.setdefault('actions', []).append({
+                    'op': 'switch_tab',
+                    'target_id': chosen.get('id'),
+                    'title': chosen.get('title', ''),
+                    'url': chosen.get('url', ''),
+                })
             elif op == 'find':
                 results[item.get('name') or 'find_%d' % idx] = json.loads(
                     page.evaluate(_JS_FIND % (_js_str(item.get('text', '')),
@@ -1352,7 +2060,15 @@ def _run_ops(page, ops):
                 results.setdefault('waits', []).append(
                     {'op': 'waitfor', 'selector': sel, 'text': txt, 'ok': ok, 'elapsed': elapsed})
             elif op == 'key':
-                results.setdefault('actions', []).append(page.press_key(item.get('key', 'Enter')))
+                before_snap, before_tabs = _capture_before_effect(page)
+                res = page.press_key(item.get('key', 'Enter'), modifiers=item.get('modifiers'))
+                page, eff = _observe_after_effect(
+                    page, before_snap, before_tabs,
+                    settle_ms=item.get('settle_ms', 150),
+                    auto_follow_tab=item.get('follow_new_tab', True),
+                )
+                res['effect'] = eff
+                results.setdefault('actions', []).append(res)
             elif op == 'eval':
                 value = page.evaluate(item['script'])
                 results[item.get('name') or ('eval_%d' % idx)] = value
@@ -1368,44 +2084,54 @@ def _run_ops(page, ops):
             results.setdefault('errors', []).append({
                 'index': idx, 'op': op, 'selector': item.get('selector'), 'error': str(e),
             })
+            if stop_on_error or item.get('stop_on_error'):
+                results['stopped_early_at'] = idx
+                break
     if page.console_errors:
         results['console_errors'] = page.console_errors
     if page.failed_requests:
         results['failed_requests'] = page.failed_requests
-    return results
+    return page, results
 
 
 def cmd_run(args):
-    """一次性拉起浏览器 + 执行整段操作序列（推荐：不依赖跨进程会话存活）。"""
+    """一次性拉起/附着浏览器 + 执行操作序列（默认保活供后续短批微循环复用）。"""
     with open(args.ops, 'r', encoding='utf-8') as f:
         spec = json.load(f)
     if isinstance(spec, dict):
         launch_cfg = spec.get('launch', {})
         ops = spec.get('ops', [])
+        spec_stop_on_error = bool(spec.get('stop_on_error', False))
     else:
-        launch_cfg, ops = {}, spec
+        launch_cfg, ops, spec_stop_on_error = {}, spec, False
 
     state, started = launch(
-        binary=launch_cfg.get('binary'),
+        binary=args.binary or launch_cfg.get('binary'),
         width=launch_cfg.get('width', 1440),
         height=launch_cfg.get('height', 900),
         dpr=launch_cfg.get('dpr', 1),
         headless=launch_cfg.get('headless', False),
         url=launch_cfg.get('url', 'about:blank'),
+        cdp_url=args.cdp_url or launch_cfg.get('cdp_url'),
+        fallback_auto=bool(args.fallback_auto or launch_cfg.get('fallback_auto', False)),
     )
     page = connect(state)
-    results = _run_ops(page, ops)
+    page, results = _run_ops(
+        page, ops, stop_on_error=bool(args.stop_on_error or spec_stop_on_error)
+    )
 
-    # 默认保活：整段走查共用同一个浏览器会话。频繁拉起/关闭会重复下载大体积 mock 数据，
-    # 也违反「一次任务只开一次浏览器」的执行铁律；确需关闭时显式加 --close。
     if args.close:
         _stop_session()
 
     payload = {
         'status': 'ok',
         'reused_existing': not started,
+        'attached': bool(state.get('attached')),
+        'headless': bool(state.get('headless')),
+        'headless_fallback': bool(state.get('headless_fallback')),
         'binary': state['binary'],
         'cdp_port': state['port'],
+        'active_target_id': getattr(page, '_target_id', None),
         'results': results,
         'session': (
             'closed（已按 --close 关闭会话；如需继续走查需重新拉起）' if args.close
@@ -1413,6 +2139,8 @@ def cmd_run(args):
                   else 'NEW_SESSION_LAUNCHED（后续请复用，勿重复拉起）')
         ),
     }
+    if state.get('fallback_warning'):
+        payload['fallback_warning'] = state['fallback_warning']
     _emit(payload)
     return 0
 
@@ -1423,12 +2151,16 @@ def main():
     )
     sub = parser.add_subparsers(dest='cmd', required=True)
 
-    p = sub.add_parser('detect', help='探测本机可用的浏览器二进制')
+    p = sub.add_parser('detect', help='探测本机可用的浏览器二进制（支持 --binary 优先校验用户指定路径/.app）')
+    p.add_argument('--binary', default=None, help='优先校验用户指定的浏览器路径或 macOS .app 包')
     p.set_defaults(func=cmd_detect)
 
-    p = sub.add_parser('probe', help='拉起浏览器并输出 CDP 端点与实测视口')
+    p = sub.add_parser('probe', help='拉起或附着浏览器并输出 CDP 端点与实测视口')
     p.add_argument('--url', default='about:blank')
-    p.add_argument('--binary', default=None)
+    p.add_argument('--binary', default=None, help='指定浏览器路径或 .app 包（L0 用户优先）')
+    p.add_argument('--cdp-url', default=None, help='附着已有 CDP 端口或 URL（如 9222 或 http://127.0.0.1:9222）')
+    p.add_argument('--fallback-auto', action='store_true',
+                   help='指定的 --binary / --cdp-url 不可用时，记录告警并自动回落本机默认浏览器探测')
     p.add_argument('--width', type=int, default=1440)
     p.add_argument('--height', type=int, default=900)
     p.add_argument('--dpr', type=float, default=1)
@@ -1457,8 +2189,14 @@ def main():
     p = sub.add_parser('status', help='查询会话状态')
     p.set_defaults(func=cmd_status)
 
-    p = sub.add_parser('run', help='一次性拉起浏览器并执行整段操作序列（推荐）')
+    p = sub.add_parser('run', help='拉起/复用浏览器并执行操作序列（推荐短批微循环调用）')
     p.add_argument('--ops', required=True, help='操作序列 JSON 文件路径')
+    p.add_argument('--binary', default=None, help='L0 用户显式指定的浏览器路径或 .app 包')
+    p.add_argument('--cdp-url', default=None, help='附着已有 CDP 端口或 URL')
+    p.add_argument('--fallback-auto', action='store_true',
+                   help='指定路径/端口不可用时留痕并自动回落本机探测')
+    p.add_argument('--stop-on-error', action='store_true',
+                   help='单步操作失败立即停止后续步骤，保留现场供替代路径排查')
     p.add_argument('--keep-open', action='store_true',
                    help='（已废弃，默认即保活）历史参数，仅为兼容旧脚本保留')
     p.add_argument('--close', action='store_true',

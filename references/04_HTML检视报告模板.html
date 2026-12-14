@@ -4,6 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="generator" content="{{REPORT_GENERATOR_SIGNATURE}}">
     <title>SASE 设计检视报告</title>
     <style>
         :root {
@@ -195,7 +196,7 @@
             min-width: 0;
         }
 
-        /* 统一占位图容器（当维度4代码审查等确实无法取图时保持双栏布局一致性） */
+        /* 统一占位图容器（当确实无法取图时保持双栏布局一致性） */
         .issue-img-placeholder {
             width: 100%;
             min-height: 260px;
@@ -294,24 +295,120 @@
         .tag-defense-downgraded { background: rgba(210, 153, 34, 0.15); color: var(--accent-warning); border: 1px solid var(--accent-warning); }
         .tag-defense-rejected { background: rgba(248, 81, 73, 0.15); color: var(--accent-error); border: 1px solid var(--accent-error); }
 
-        /* 归因标签：实现缺陷 / 样本数据（不计分）/ 视觉打磨 */
+        /* 归因标签：需求/体验缺陷 / 样本数据（不计分）/ 原型待定义（不计分）/ 技术升级建议（不计分）/ 视觉打磨 */
         .tag-root-flow { background: rgba(58, 134, 255, 0.12); color: var(--accent-info); border: 1px solid var(--accent-info); }
         .tag-root-sample { background: rgba(139, 148, 158, 0.12); color: var(--text-dim); border: 1px dashed var(--text-dim); }
+        .tag-root-demo-stub { background: rgba(210, 153, 34, 0.10); color: var(--accent-warning); border: 1px dashed rgba(210, 153, 34, 0.65); }
+        .tag-root-tech-upgrade { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px dashed rgba(56, 189, 248, 0.7); }
         .tag-root-polish { background: rgba(131, 56, 236, 0.1); color: var(--accent-dim); border: 1px solid var(--accent-dim); }
 
-        /* 样本数据待对齐清单：与计分问题分区展示 */
+        /* 统一富文本归一化排版（消除不同模型换行/序号/行内代码样式漂移） */
+        .rich-text p {
+            margin: 0 0 6px 0;
+        }
+        .rich-text p:last-child {
+            margin-bottom: 0;
+        }
+        .rich-text ol.step-list,
+        .rich-text ul.step-list {
+            margin: 4px 0 6px 0;
+            padding-left: 18px;
+        }
+        .rich-text .step-list li {
+            margin-bottom: 4px;
+            line-height: 1.7;
+        }
+        .rich-text code {
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-size: 12px;
+            color: #e6edf3;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        }
+        .rich-text strong {
+            color: #e6edf3;
+            font-weight: 600;
+        }
+
+        /* 区块分级标题：核心必改 vs 体验细节优化 vs Demo 待定义清单 */
+        .tier-section-header {
+            margin: 40px 0 18px 0;
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .tier-section-header h2 {
+            color: #fff;
+            font-size: 20px;
+            margin: 0;
+            border-left: 4px solid var(--accent-warning);
+            padding-left: 12px;
+        }
+        .tier-section-header.tier-polish h2 {
+            border-left-color: var(--accent-dim);
+            font-size: 18px;
+        }
+        .tier-section-header .tier-sub {
+            color: var(--text-dim);
+            font-size: 13px;
+        }
+
+        /* 紧凑缩略图按钮（用于体验打磨表 & Demo 待定义清单表内点开看原图，不占大屏） */
+        .compact-thumb-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            margin-top: 6px;
+            padding: 3px 9px;
+            background: rgba(58, 134, 255, 0.1);
+            border: 1px solid rgba(58, 134, 255, 0.35);
+            border-radius: 6px;
+            color: var(--accent-info);
+            font-size: 11px;
+            cursor: zoom-in;
+            user-select: none;
+        }
+        .compact-thumb-btn:hover {
+            background: rgba(58, 134, 255, 0.2);
+        }
+
+        /* Demo 样本数据与原型待定义清单：紧凑折叠表格，彻底告别大屏卡片刷屏 */
         .sample-issue-section {
-            margin-top: 34px;
+            margin-top: 40px;
             padding-top: 26px;
             border-top: 1px dashed var(--border-color);
         }
-        .sample-section-head h2 {
-            font-size: 18px;
-            margin: 0 0 8px;
+        .sample-details-box {
+            background: rgba(255, 255, 255, 0.015);
+            border: 1px dashed var(--border-color);
+            border-radius: 12px;
+            padding: 16px 20px;
+        }
+        .sample-details-box summary {
+            cursor: pointer;
+            list-style: none;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            color: #e6edf3;
+            font-size: 16px;
+            font-weight: 600;
+        }
+        .sample-details-box summary::-webkit-details-marker {
+            display: none;
+        }
+        .sample-summary-hint {
+            font-size: 12px;
+            font-weight: 400;
             color: var(--text-dim);
         }
-        .sample-section-head p {
-            margin: 0 0 20px;
+        .sample-section-desc {
+            margin: 10px 0 16px 0;
             font-size: 13px;
             line-height: 1.7;
             color: var(--text-dim);
@@ -694,7 +791,7 @@
         .status-danger  { background: rgba(248, 81, 73, 0.15);  color: var(--accent-error); }
         .status-warning { background: rgba(210, 153, 34, 0.15); color: var(--accent-warning); }
 
-        /* 维度 4 完备性汇总表格样式 */
+        /* 紧凑汇总表格样式（体验打磨建议表 & Demo 待定义清单表共用） */
         .dim4-table-section {
             margin-top: 40px;
             margin-bottom: 40px;
@@ -865,16 +962,15 @@
             </div>
         </section>
 
-        <!-- 四大维度定性结论 -->
+        <!-- 三大维度定性结论 -->
         <!-- 
           🔒【定性结论唯一合法枚举白名单（严禁任何同义词替换或附加百分比/符号）】:
           - DIMENSION_1_RESULT (体验目标): 超预期达成 (result-pass) | 达成 (result-pass) | 基础达成 (result-warning) | 未达成 (result-fail) | 未显式走查
           - DIMENSION_2_RESULT (产品理念): 符合 (result-pass) | 基本符合，有优化空间 (result-pass) | 部分符合 (result-warning) | 不符合 (result-fail) | 未显式走查
           - DIMENSION_3_RESULT (常规交互): 通过 (result-pass) | 基本通过，有优化空间 (result-pass) | 基础达成 (result-warning) | 未达成 (result-fail) | 未显式走查
-          - DIMENSION_4_RESULT (方案完备): 完备 (result-pass) | 基本完备，存在边缘缺失 (result-pass) | 完备性不足 (result-warning) | 严重缺失 (result-fail) | 未显式走查
         -->
         <section class="conclusion-section">
-            <h2>四大维度检视定性结论</h2>
+            <h2>三大维度检视定性结论</h2>
             <div class="conclusion-table-wrapper">
                 <table class="conclusion-table">
                     <thead>
@@ -926,19 +1022,6 @@
                                 <span class="issue-count-tag {{DIMENSION_3_ISSUE_COUNT_CLASS}}">{{DIMENSION_3_ISSUE_COUNT}}</span>
                             </td>
                             <td class="dimension-notes">{{DIMENSION_3_EXPLANATION}}</td>
-                        </tr>
-                        <!-- 维度 4 -->
-                        <tr>
-                            <td class="dimension-name">维度 4：方案完备性检视</td>
-                            <td class="dimension-intent">{{DIMENSION_4_INTENT}}</td>
-                            <td class="dimension-content">{{DIMENSION_4_CONTENT}}</td>
-                            <td style="text-align: center;">
-                                <span class="dimension-result {{DIMENSION_4_RESULT_CLASS}}">{{DIMENSION_4_RESULT}}</span>
-                            </td>
-                            <td style="text-align: center;">
-                                <span class="issue-count-tag {{DIMENSION_4_ISSUE_COUNT_CLASS}}">{{DIMENSION_4_ISSUE_COUNT}}</span>
-                            </td>
-                            <td class="dimension-notes">{{DIMENSION_4_EXPLANATION}}</td>
                         </tr>
                     </tbody>
                 </table>

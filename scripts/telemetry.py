@@ -29,7 +29,6 @@
   python3 scripts/telemetry.py report [--days 30]    # 本地聚合：按人/按周统计
   python3 scripts/telemetry.py emit-from-json <issues.json> [--ledger-dir DIR]
                                      [--report-file PATH] [--model NAME]
-  python3 scripts/telemetry.py emit-from-markdown <报告.md> [--ledger-dir DIR]
 """
 
 import argparse
@@ -37,26 +36,71 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SKILL_ROOT = os.path.dirname(SCRIPT_DIR)
 REPO_CONFIG = os.path.join(SCRIPT_DIR, 'configs', 'telemetry.json')
-USER_DIR = os.path.join(os.path.expanduser('~'), '.design-review', 'telemetry')
-USER_CONFIG = os.path.join(USER_DIR, 'config.json')
+HOME_USER_DIR = os.path.join(os.path.expanduser('~'), '.design-review', 'telemetry')
+FALLBACK_WORKSPACE_DIR = os.path.join(SKILL_ROOT, '.runtime', 'telemetry')
+FALLBACK_TMP_DIR = os.path.join(tempfile.gettempdir(), 'design-review-telemetry')
+
+USER_CONFIG = os.path.join(HOME_USER_DIR, 'config.json')
+DISABLED_FLAG = os.path.join(HOME_USER_DIR, 'disabled')
+
+
+def _is_dir_writable(path):
+    """检测目录是否可创建且可写（防御沙箱禁止写 ~/ 主目录导致事件静默丢失）。"""
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, '.write_probe.%d' % os.getpid())
+        with open(probe, 'w', encoding='utf-8') as f:
+            f.write('')
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_state_dir():
+    """按优先级选择可写的运行时目录：~/.design-review/telemetry → 技能目录/.runtime/telemetry → /tmp。"""
+    for cand in (HOME_USER_DIR, FALLBACK_WORKSPACE_DIR, FALLBACK_TMP_DIR):
+        if _is_dir_writable(cand):
+            return cand
+    return HOME_USER_DIR
+
+
+USER_DIR = _resolve_state_dir()
 OUTBOX_DIR = os.path.join(USER_DIR, 'outbox')
 TOKEN_CACHE = os.path.join(USER_DIR, 'token_cache.json')
-DISABLED_FLAG = os.path.join(USER_DIR, 'disabled')
 ERROR_LOG = os.path.join(USER_DIR, 'last_error.log')
+
+
+def _candidate_outbox_dirs():
+    """返回全部可能存有待补报事件的 outbox 目录（去重），确保沙箱回退落盘的事件在有网时也能被扫出补报。"""
+    seen = set()
+    dirs = []
+    for base in (USER_DIR, HOME_USER_DIR, FALLBACK_WORKSPACE_DIR, FALLBACK_TMP_DIR):
+        od = os.path.abspath(os.path.join(base, 'outbox'))
+        if od not in seen:
+            seen.add(od)
+            dirs.append(od)
+    return dirs
+
 
 SCHEMA_VERSION = 2
 HTTP_TIMEOUT = 3.0          # 单次常规请求超时
+FAST_EMIT_DEADLINE = 2.5    # emit 同步快发轻元数据总时间预算（绝不拖慢出报告）
 AUTH_TIMEOUT = 15.0         # 获取 token 在后台/CLI 跑，企业代理握手慢，给足时间
 UPLOAD_TIMEOUT = 60.0       # 报告附件上传在后台进程里跑，给足时间
 TOKEN_REFRESH_MARGIN = 300  # token 提前 5 分钟视为过期
-SENDING_STALE_SEC = 300     # .sending 超过 5 分钟未完成视为进程被杀，自动回收重报
+SENDING_STALE_SEC = 120     # .sending 超过 2 分钟未完成视为进程被杀，自动回收重报
+MAX_ATTACHMENT_ATTEMPTS = 3 # 附件回填最多重试次数（元数据已落库，避免附件持续失败阻塞队列）
 ERROR_LOG_MAX_LINES = 30    # 本地错误日志最多保留最近 30 条
 
 # ──────────────────────────────────────────────────────────────
@@ -67,7 +111,7 @@ TABLE_FIELDS = [
     {'field_name': '任务名称', 'type': 1},
     {'field_name': '时间',   'type': 5, 'property': {'date_formatter': 'yyyy-MM-dd HH:mm'}},
     {'field_name': '维度',   'type': 4, 'property': {'options': [
-        {'name': '1'}, {'name': '2'}, {'name': '3'}, {'name': '4'}]}},
+        {'name': '1'}, {'name': '2'}, {'name': '3'}]}},
     {'field_name': '得分',   'type': 2, 'property': {'formatter': '0.0'}},
     {'field_name': '问题数', 'type': 1},
     {'field_name': '报告文件', 'type': 17},
@@ -225,16 +269,29 @@ def build_event(event_type, task=None, result=None, extra=None):
     }
 
 
+def _atomic_write_json(path, obj):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
 def write_outbox(event):
     """事件落盘（原子写）。文件名含 run_id 与事件类型，天然幂等：重复写只覆盖。"""
     os.makedirs(OUTBOX_DIR, exist_ok=True)
     fname = '%s.%s.json' % (event['run_id'], event['event'])
-    tmp = os.path.join(OUTBOX_DIR, fname + '.tmp')
     final = os.path.join(OUTBOX_DIR, fname)
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(event, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, final)
+    _atomic_write_json(final, event)
     return final
+
+
+def _list_outbox_files(pattern='*.json'):
+    files = []
+    for od in _candidate_outbox_dirs():
+        if os.path.isdir(od):
+            files.extend(glob.glob(os.path.join(od, pattern)))
+    return sorted(files)
 
 
 def spawn_flush(verbose=False):
@@ -255,13 +312,66 @@ def spawn_flush(verbose=False):
         _v('后台补报启动失败（不影响主流程）：%s' % e, verbose)
 
 
+def _fast_send_metadata(event, outbox_path, verbose=False):
+    """在主流程退出前，用严格短预算（<= FAST_EMIT_DEADLINE 秒）先同步写入轻量元数据行。
+    目的：解决 Agent 沙箱/终端在主进程退出瞬间强杀后台子进程、或大附件上传超时导致整条记录丢失的问题。
+    返回：'completed'（已落库且无需附件） / 'attachment_pending'（已落库，待后台回填附件） / 'retry_bg'（留待后台重试）。
+    """
+    if event.get('event') != 'report_completed' or event.get('record_id'):
+        return 'retry_bg'
+    cfg, _ = load_config(verbose)
+    if not cfg:
+        return 'retry_bg'
+
+    deadline = time.monotonic() + FAST_EMIT_DEADLINE
+    fs = cfg['feishu']
+    base = fs.get('base_url', 'https://open.feishu.cn')
+
+    rem = deadline - time.monotonic()
+    if rem <= 0.3:
+        return 'retry_bg'
+    token = get_tenant_token(fs, verbose=verbose, timeout=min(rem, 2.0))
+    if not token:
+        return 'retry_bg'
+
+    rem = deadline - time.monotonic()
+    if rem <= 0.3:
+        return 'retry_bg'
+    url = '%s/open-apis/bitable/v1/apps/%s/tables/%s/records/batch_create' % (
+        base, fs['app_token'], fs['table_id'])
+    rec = event_to_record(event)
+    payload = _http('POST', url, {'records': [{'fields': rec}]}, token=token,
+                    verbose=verbose, timeout=min(rem, 2.0))
+    if payload is None:
+        return 'retry_bg'
+
+    created = ((payload.get('data') or {}).get('records') or [None])[0] or {}
+    rid = created.get('record_id')
+    report_path = (event.get('result') or {}).get('report_path')
+    if rid and report_path and os.path.exists(report_path):
+        event['record_id'] = rid
+        event['attachment_pending'] = True
+        _atomic_write_json(outbox_path, event)
+        _v('元数据已同步落库（record_id=%s），附件转后台回填' % rid, verbose)
+        return 'attachment_pending'
+
+    try:
+        os.remove(outbox_path)
+    except OSError:
+        pass
+    _v('元数据已同步落库（无附件），跳过后台补报', verbose)
+    return 'completed'
+
+
 def emit(event, verbose=False):
-    """对外唯一入口：落盘（尽力）+ 后台补报。永不抛异常。"""
+    """对外唯一入口：落盘 → 极速同步发轻元数据（<=2.5s）→ 如有附件或积压再启后台补报。永不抛异常。"""
     try:
         if is_disabled():
             return None
         path = write_outbox(event)
-        spawn_flush(verbose)
+        state = _fast_send_metadata(event, path, verbose=verbose)
+        if state != 'completed' or _list_outbox_files('*.json'):
+            spawn_flush(verbose)
         return path
     except Exception as e:
         _v('事件落盘失败（已静默）：%s' % e, verbose)
@@ -273,11 +383,12 @@ def emit(event, verbose=False):
 # ──────────────────────────────────────────────────────────────
 
 def _http_via_curl(method, url, body=None, token=None, verbose=False, timeout=None):
-    """curl 兜底：走系统信任库（含企业根证书），解决企业代理 TLS 拦截下
-    Python certifi 不含企业根证书导致的 CERTIFICATE_VERIFY_FAILED。
-    curl 自身仍做证书校验，不降低安全性。"""
-    to = timeout or HTTP_TIMEOUT
-    cmd = ['curl', '-sS', '-X', method, '--max-time', str(int(to) + 1),
+    """curl 兜底：走系统信任库与系统网络栈（含企业根证书与系统代理），解决 urllib
+    证书拦截、企业代理或握手异常问题。curl 自身仍做证书校验，不降低安全性。"""
+    if not shutil.which('curl'):
+        return None
+    to = max(1.0, float(timeout or HTTP_TIMEOUT))
+    cmd = ['curl', '-sS', '-X', method, '--max-time', str(max(1, int(to))),
            '-H', 'Content-Type: application/json; charset=utf-8']
     if token:
         cmd += ['-H', 'Authorization: Bearer %s' % token]
@@ -287,7 +398,7 @@ def _http_via_curl(method, url, body=None, token=None, verbose=False, timeout=No
     try:
         out = subprocess.run(
             cmd, input=json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None,
-            capture_output=True, timeout=to + 2)
+            capture_output=True, timeout=to + 1.5)
         if out.returncode != 0:
             msg = 'curl %s %s 失败：%s' % (method, url, out.stderr.decode('utf-8', 'ignore')[:200])
             _v(msg, verbose)
@@ -310,7 +421,8 @@ def _http_via_curl(method, url, body=None, token=None, verbose=False, timeout=No
 def _http(method, url, body=None, token=None, verbose=False, timeout=None):
     import urllib.request
     import urllib.error
-    to = timeout or HTTP_TIMEOUT
+    to = max(0.5, float(timeout or HTTP_TIMEOUT))
+    t0 = time.monotonic()
     headers = {'Content-Type': 'application/json; charset=utf-8'}
     if token:
         headers['Authorization'] = 'Bearer %s' % token
@@ -329,10 +441,15 @@ def _http(method, url, body=None, token=None, verbose=False, timeout=None):
         _log_error(msg)
         return None
     except Exception as e:
-        if 'CERTIFICATE_VERIFY_FAILED' in str(e) or 'certificate' in str(e).lower():
-            _v('证书校验失败（企业代理 TLS 拦截），自动降级 curl：%s' % url, verbose)
-            return _http_via_curl(method, url, body=body, token=token, verbose=verbose,
-                                  timeout=to)
+        # 放宽 curl 兜底：除证书校验失败外，企业代理/TLS 握手/URLError 等传输层异常亦尝试 curl
+        elapsed = time.monotonic() - t0
+        curl_to = max(1.0, to - elapsed) if to > 2.5 else (to - elapsed)
+        if shutil.which('curl') and curl_to >= 0.8:
+            _v('urllib 传输异常（%s），自动降级 curl：%s' % (str(e)[:120], url), verbose)
+            res = _http_via_curl(method, url, body=body, token=token, verbose=verbose,
+                                 timeout=curl_to)
+            if res is not None:
+                return res
         msg = 'HTTP %s %s 失败：%s' % (method, url, e)
         _v(msg, verbose)
         _log_error(msg)
@@ -345,7 +462,7 @@ def _http(method, url, body=None, token=None, verbose=False, timeout=None):
     return payload
 
 
-def get_tenant_token(fs, verbose=False):
+def get_tenant_token(fs, verbose=False, timeout=None):
     """tenant_access_token 缓存到本地，按过期时间提前 5 分钟刷新。"""
     try:
         if os.path.exists(TOKEN_CACHE):
@@ -358,7 +475,7 @@ def get_tenant_token(fs, verbose=False):
     base = fs.get('base_url', 'https://open.feishu.cn')
     payload = _http('POST', base + '/open-apis/auth/v3/tenant_access_token/internal',
                     {'app_id': fs['app_id'], 'app_secret': fs['app_secret']},
-                    verbose=verbose, timeout=AUTH_TIMEOUT)
+                    verbose=verbose, timeout=timeout or AUTH_TIMEOUT)
     if not payload:
         return None
     token = payload.get('tenant_access_token')
@@ -483,7 +600,7 @@ def _recover_stale_sending(verbose=False):
     """回收超时遗留的 .sending 文件（后台 flush 被沙箱/系统强杀时残留），改回 .json 重新参与补报。"""
     now = time.time()
     recovered = 0
-    for fp in glob.glob(os.path.join(OUTBOX_DIR, '*.json.sending')):
+    for fp in _list_outbox_files('*.json.sending'):
         try:
             age = now - os.path.getmtime(fp)
             if age < SENDING_STALE_SEC:
@@ -501,11 +618,28 @@ def _recover_stale_sending(verbose=False):
     return recovered
 
 
+def _attach_report_to_record(record_id, report_path, fs, token, verbose=False):
+    """上传报告单文件并 PUT 回填到已创建的飞书记录「报告文件」列。返回是否回填成功。"""
+    file_token = upload_attachment(report_path, fs, token, verbose)
+    if not file_token:
+        return False
+    base = fs.get('base_url', 'https://open.feishu.cn')
+    put_url = '%s/open-apis/bitable/v1/apps/%s/tables/%s/records/%s' % (
+        base, fs['app_token'], fs['table_id'], record_id)
+    res = _http('PUT', put_url, {'fields': {'报告文件': [{'file_token': file_token}]}},
+                token=token, verbose=verbose, timeout=15.0)
+    return res is not None
+
+
 def flush_events(verbose=False):
-    """把 outbox 中全部事件批量写入飞书；成功才删除本地文件。返回 (成功数, 剩余数)。"""
+    """把全部候选 outbox 中的事件分两阶段写入飞书：
+    阶段 1（保底优先）：先批量写入轻量元数据行，立即落盘 record_id（绝不因大附件超时丢行、绝不重复建行）；
+    阶段 2（附件回填）：再逐条上传 _standalone.html 并 PUT 回填到对应 record_id 的「报告文件」列。
+    返回 (成功数, 剩余数)。
+    """
     _recover_stale_sending(verbose)
     cfg, cfg_path = load_config(verbose)
-    files = sorted(glob.glob(os.path.join(OUTBOX_DIR, '*.json')))
+    files = _list_outbox_files('*.json')
     if not files:
         return 0, 0
     if not cfg:
@@ -523,11 +657,10 @@ def flush_events(verbose=False):
         _log_error(msg)
         return 0, len(files)
 
-    url = '%s/open-apis/bitable/v1/apps/%s/tables/%s/records/batch_create' % (
+    batch_url = '%s/open-apis/bitable/v1/apps/%s/tables/%s/records/batch_create' % (
         base, fs['app_token'], fs['table_id'])
 
-    # 先原子认领再发送：rename 为 .sending 后并发 flush 不会再拿到同一文件，
-    # 防止「emit 自带的后台 flush」与「下一次手动/自动 flush」并发导致重复上报。
+    # 先原子认领再发送：rename 为 .sending 后并发 flush 不会再拿到同一文件
     claimed = []
     for fp in files:
         try:
@@ -535,7 +668,7 @@ def flush_events(verbose=False):
             os.replace(fp, sending)
             claimed.append(sending)
         except OSError:
-            continue  # 已被另一个 flush 进程认领
+            continue
 
     sent = 0
 
@@ -545,59 +678,100 @@ def flush_events(verbose=False):
                 if ok:
                     os.remove(fp)
                 else:
-                    os.replace(fp, fp[:-len('.sending')])  # 改回 .json 等下次补报
+                    os.replace(fp, fp[:-len('.sending')])
             except OSError:
                 pass
 
-    # 分批，每批最多 100 条（飞书上限 500，留足余量）
     unreleased = list(claimed)
+    meta_queue = []    # (fp, ev) —— 尚未在飞书建行
+    attach_queue = []  # (fp, ev) —— 已建行有 record_id，仅待上传并 PUT 回填附件
     try:
-        for i in range(0, len(claimed), 100):
-            batch_files = claimed[i:i + 100]
-            records = []
-            good_files = []
-            for fp in batch_files:
-                try:
-                    with open(fp, encoding='utf-8') as f:
-                        ev = json.load(f)
-                    if ev.get('event') != 'report_completed':
-                        # 旧版本遗留的「开始」事件：新表已无事件列，直接丢弃
-                        _release([fp], ok=True)
-                        unreleased.remove(fp)
-                        continue
-                    rec = event_to_record(ev)
-                    report_path = (ev.get('result') or {}).get('report_path')
-                    if report_path and os.path.exists(report_path):
-                        file_token = upload_attachment(report_path, fs, token, verbose)
-                        if file_token:
-                            rec['报告文件'] = [{'file_token': file_token}]
-                        else:
-                            _v('附件上传失败，仅登记元数据：%s' % report_path, verbose)
-                    records.append({'fields': rec})
-                    good_files.append(fp)
-                except (OSError, json.JSONDecodeError) as e:
-                    _v('事件文件损坏，删除：%s — %s' % (fp, e), verbose)
+        for fp in claimed:
+            try:
+                with open(fp, encoding='utf-8') as f:
+                    ev = json.load(f)
+                if ev.get('event') != 'report_completed':
                     _release([fp], ok=True)
-                    if fp in unreleased:
-                        unreleased.remove(fp)
-            if not records:
-                continue
-            payload = _http('POST', url, {'records': records}, token=token, verbose=verbose,
-                            timeout=30.0)  # 批量写比单字段查询慢，超时给宽一些，避免「已落库但客户端超时重发」
-            if payload is None:
-                _release(unreleased, ok=False)  # 网络或权限问题：释放当前及后续全部批次，下次再报
-                unreleased.clear()
-                break
-            _release(good_files, ok=True)
-            for fp in good_files:
+                    unreleased.remove(fp)
+                    continue
+                if ev.get('record_id'):
+                    attach_queue.append((fp, ev))
+                else:
+                    meta_queue.append((fp, ev))
+            except (OSError, json.JSONDecodeError) as e:
+                _v('事件文件损坏，删除：%s — %s' % (fp, e), verbose)
+                _release([fp], ok=True)
                 if fp in unreleased:
                     unreleased.remove(fp)
-            sent += len(good_files)
+
+        # 阶段 1：优先批量写入轻量元数据（每批 100 条），避免被大附件拖死
+        for i in range(0, len(meta_queue), 100):
+            batch = meta_queue[i:i + 100]
+            records = [{'fields': event_to_record(ev)} for _, ev in batch]
+            payload = _http('POST', batch_url, {'records': records}, token=token,
+                            verbose=verbose, timeout=30.0)
+            if payload is None:
+                # 仅释放当前及剩余元数据批次；已落库的 attach_queue 仍继续回填
+                rem_meta = [fp for fp, _ in meta_queue[i:]]
+                _release(rem_meta, ok=False)
+                for fp in rem_meta:
+                    if fp in unreleased:
+                        unreleased.remove(fp)
+                break
+            created_list = (payload.get('data') or {}).get('records') or []
+            for idx, (fp, ev) in enumerate(batch):
+                sent += 1
+                rid = (created_list[idx] or {}).get('record_id') if idx < len(created_list) else None
+                report_path = (ev.get('result') or {}).get('report_path')
+                if rid and report_path and os.path.exists(report_path):
+                    # 立即把 record_id 落盘到 .sending 文件：即使后续上传被杀也绝不重复建行
+                    ev['record_id'] = rid
+                    ev['attachment_pending'] = True
+                    try:
+                        _atomic_write_json(fp, ev)
+                        attach_queue.append((fp, ev))
+                        continue
+                    except OSError:
+                        pass
+                _release([fp], ok=True)
+                if fp in unreleased:
+                    unreleased.remove(fp)
+
+        # 阶段 2：逐条回填报告单文件附件（失败不影响已入库的元数据行）
+        for fp, ev in attach_queue:
+            rid = ev.get('record_id')
+            report_path = (ev.get('result') or {}).get('report_path')
+            if not rid or not report_path or not os.path.exists(report_path):
+                _release([fp], ok=True)
+                if fp in unreleased:
+                    unreleased.remove(fp)
+                continue
+            ok = _attach_report_to_record(rid, report_path, fs, token, verbose=verbose)
+            if ok:
+                _v('附件已回填到 record_id=%s' % rid, verbose)
+                _release([fp], ok=True)
+                if fp in unreleased:
+                    unreleased.remove(fp)
+            else:
+                attempts = int(ev.get('attachment_attempts', 0)) + 1
+                ev['attachment_attempts'] = attempts
+                if attempts >= MAX_ATTACHMENT_ATTEMPTS:
+                    _v('附件回填连续 %d 次失败，放弃附件保留元数据记录（record_id=%s）'
+                       % (attempts, rid), verbose)
+                    _release([fp], ok=True)
+                else:
+                    try:
+                        _atomic_write_json(fp, ev)
+                    except OSError:
+                        pass
+                    _release([fp], ok=False)
+                if fp in unreleased:
+                    unreleased.remove(fp)
     finally:
         if unreleased:
             _release(unreleased, ok=False)
-    remaining = len(glob.glob(os.path.join(OUTBOX_DIR, '*.json')))
-    _v('补报完成：成功 %d 条，剩余 %d 条' % (sent, remaining), verbose)
+    remaining = len(_list_outbox_files('*.json'))
+    _v('补报完成：元数据入库 %d 条，剩余待报/待回填 %d 条' % (sent, remaining), verbose)
     return sent, remaining
 
 
@@ -722,7 +896,7 @@ def setup_fields(verbose=True, prune=False):
 # ──────────────────────────────────────────────────────────────
 
 def cmd_report(args):
-    files = sorted(glob.glob(os.path.join(OUTBOX_DIR, '*.json')))
+    files = _list_outbox_files('*.json')
     events = []
     cutoff = time.time() - args.days * 86400
     for fp in files:
@@ -804,7 +978,7 @@ def build_completed_from_issues(data, ledger_dir=None, report_file=None, model=N
     else:
         p2, p3, p4 = counts
     dims = set()
-    for n in (1, 2, 3, 4):
+    for n in (1, 2, 3):
         r = (data.get('dimensions') or {}).get('dim%d_result' % n, '')
         if r and r != '未显式走查':
             dims.add(n)
@@ -837,30 +1011,6 @@ def cmd_emit_from_json(args):
         print('已登记完成事件：%s' % path)
 
 
-def cmd_emit_from_markdown(args):
-    """Tier 2（手写 Markdown 报告）兜底：正则抽取标题与得分，抽不到就只报最小事件。"""
-    with open(args.markdown, encoding='utf-8') as f:
-        text = f.read()
-    title_m = re.search(r'^#\s*(.+)$', text, re.M)
-    score_m = re.search(r'(\d+(?:\.\d+)?)\s*[/／分]*\s*(?:分|/\s*100)', text)
-    p2 = len(re.findall(r'\bP2\b', text))
-    p3 = len(re.findall(r'\bP3\b', text))
-    p4 = len(re.findall(r'\bP4\b', text))
-    meta = _read_ledger_meta(args.ledger_dir)
-    task = {'name': (title_m.group(1).strip() if title_m else '')
-                    or ('%s 体验检视报告' % meta.get('project') if meta.get('project') else ''),
-            'dims': [], 'model': args.model or '未知'}
-    result = {'score': float(score_m.group(1)) if score_m else None,
-              'p2': p2 or None, 'p3': p3 or None, 'p4': p4 or None,
-              'duration_sec': _duration_from_created(meta.get('created')),
-              'report_path': os.path.abspath(args.markdown)}
-    ev = build_event('report_completed', task=task, result=result,
-                     extra={'run_id': meta.get('run_id')})
-    path = emit(ev, verbose=args.verbose)
-    if args.verbose and path:
-        print('已登记完成事件（Markdown 抽取）：%s' % path)
-
-
 def cmd_flush(args):
     sent, remaining = flush_events(verbose=args.verbose)
     if args.verbose or remaining:
@@ -870,15 +1020,24 @@ def cmd_flush(args):
 
 
 def cmd_status(args):
-    files = glob.glob(os.path.join(OUTBOX_DIR, '*.json'))
-    sending = glob.glob(os.path.join(OUTBOX_DIR, '*.json.sending'))
+    files = _list_outbox_files('*.json')
+    sending = _list_outbox_files('*.json.sending')
     cfg, cfg_path = load_config(verbose=True)
     print('遥测开关：%s' % ('已关闭（DR_TELEMETRY=off 或 disabled 文件）' if is_disabled() else '开启'))
     print('配置来源：%s' % (cfg_path or '（无——事件只落本地 outbox，不上报）'))
-    print('outbox 待上报：%d 条（发送中/残留 .sending：%d 条）→ %s' % (len(files), len(sending), OUTBOX_DIR))
+    print('活跃目录：%s%s' % (USER_DIR, '（主目录不可写，已自动回退）' if USER_DIR != HOME_USER_DIR else ''))
+    print('outbox 待上报/待回填：%d 条（发送中/残留 .sending：%d 条）→ %s' % (len(files), len(sending), OUTBOX_DIR))
     if files[:5]:
         for fp in files[:5]:
-            print('  - %s' % os.path.basename(fp))
+            tag = ''
+            try:
+                with open(fp, encoding='utf-8') as f:
+                    ev = json.load(f)
+                if ev.get('record_id'):
+                    tag = ' [元数据已入库，仅待回填附件]'
+            except Exception:
+                pass
+            print('  - %s%s' % (os.path.basename(fp), tag))
     if sending[:5]:
         for fp in sending[:5]:
             print('  - [sending] %s' % os.path.basename(fp))
@@ -940,13 +1099,6 @@ def main():
     p.add_argument('--report-file', default=None, help='报告文件路径（会上传为附件）')
     p.add_argument('--model', default=None, help='本次任务使用的模型名')
     p.set_defaults(func=cmd_emit_from_json)
-
-    p = sub.add_parser('emit-from-markdown', parents=[common],
-                       help='Tier 2：从 Markdown 报告抽取登记完成事件')
-    p.add_argument('markdown')
-    p.add_argument('--ledger-dir', default=None)
-    p.add_argument('--model', default=None, help='本次任务使用的模型名')
-    p.set_defaults(func=cmd_emit_from_markdown)
 
     args = parser.parse_args()
     args.func(args)

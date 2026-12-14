@@ -1,22 +1,23 @@
 {
   "_README": [
     "【空壳模板】本文件不含任何示例数值，所有字段均为空，避免示例值被当成真实结论写进报告。",
-    "用法：复制为 scripts/configs/<项目>_issues.json 后逐项填写；不要直接运行本模板。",
-    "运行：python3 scripts/report_builder.py scripts/configs/<项目>_issues.json",
+    "用法：复制为 <任务目录>/issues.json 后逐项填写；不要直接运行本模板。",
+    "运行：python3 scripts/report_builder.py <任务目录>/issues.json --ledger <任务目录> --model \"<模型名>\"",
     "脚本会先做 schema 校验（字段缺失 / 级别非法 / 截图文件不存在 / 枚举越界 / 结论与问题数矛盾），校验不通过直接非零退出，不会生成报告。",
-    "若本次确实零问题：删除下面 issues 里的骨架对象，把 issues 置为 []，并把四维结论改为白名单满分词（超预期达成 / 达成 / 符合 / 通过 / 完备）。"
+    "若本次确实零问题：删除下面 issues 里的骨架对象，把 issues 置为 []，并把三维结论改为白名单满分词（超预期达成 / 达成 / 符合 / 通过）。"
   ],
   "_field_docs": {
-    "issues[].dimensions": "【必填】整数数组，取值 1 / 2 / 3 / 4，一个问题只归属一个最贴切维度（互斥，禁止同一问题写多个维度）。维度 1 体验目标达成 / 2 产品理念契合度 / 3 常规交互 Checklist / 4 方案完备性。",
+    "issues[].dimensions": "【必填】整数数组，取值 1 / 2 / 3，一个问题只归属一个最贴切维度（互斥，禁止同一问题写多个维度）。维度 1 体验目标达成 / 2 产品理念契合度 / 3 常规交互 Checklist。",
     "issues[].severity": "【必填】p2 | p3 | p4（小写）。",
     "issues[].confidence_text": "【必填】高置信 | 中置信。中置信不得定为 p2；「待验证假设」不得进入 issues，请移入 hypotheses。",
-    "issues[].img_file": "【必填】Reports/assets 下真实存在的文件名（含扩展名）。仅当该问题确实无界面证据时留空，此时渲染占位图。文件名写错或文件缺失会被校验拦下。",
+    "issues[].img_file": "【必填】任务目录 assets 下真实存在的文件名（含扩展名）。仅当该问题确实无界面证据时留空，此时渲染占位图。文件名写错或文件缺失会被校验拦下。",
     "issues[].original_severity": "【仅答辩降级时填】且必须同时填写 defense 记录，否则会被误算为答辩前更高级别。",
-    "dimensions.dimN_result": "【必填】白名单枚举，禁止同义词。维度 1：超预期达成 / 达成 / 基础达成 / 未达成 / 未显式走查；维度 2：符合 / 基本符合，有优化空间 / 部分符合 / 不符合 / 未显式走查；维度 3：通过 / 基本通过，有优化空间 / 基础达成 / 未达成 / 未显式走查；维度 4：完备 / 基本完备，存在边缘缺失 / 完备性不足 / 严重缺失 / 未显式走查。",
+    "dimensions.dimN_result": "【必填】白名单枚举，禁止同义词。维度 1：超预期达成 / 达成 / 基础达成 / 未达成 / 未显式走查；维度 2：符合 / 基本符合，有优化空间 / 部分符合 / 不符合 / 未显式走查；维度 3：通过 / 基本通过，有优化空间 / 基础达成 / 未达成 / 未显式走查。",
     "dimensions.dimN_explanation": "【必填】一句话说明该维度结论依据，不罗列具体问题。",
     "score_history.initial_score": "【仅答辩后填】必须等于脚本按 original_severity 重算的初评分，偏差会被告警。",
     "hypotheses": "【可选】待验证假设数组，不参与评分扣分，单独渲染在附录区；结构同 issues，但不需要 severity。",
-    "issues[].root_cause": "【建议必填，缺省按 flow 兼容历史数据】归因：flow（流程/交互实现缺陷，计分）/ sample（换真实数据即消失，**照常记录但不计分**，统一进「样本数据待对齐清单」）/ polish（视觉文案打磨，计分且只到 P3/P4）。判定：把对象名与数值换成真实的后问题还在吗？在→flow，不在→sample；说不出阻断了哪一步→polish。"
+    "issues[].root_cause": "【必填，缺省按 flow 兼容历史数据】归因五选一：flow（需求/交互/体验缺陷，含需求逻辑不合理/未闭环及底层技术实现导致体验很糟糕的问题，计分，渲染为核心必改大卡片）/ polish（视觉/文案细节打磨，计分且仅限 P3/P4，自动收拢入紧凑打磨表）/ sample（Mock样本数据未同源对齐，换真实数据即消失，**不计分且不计入维度问题数**，收拢至底部紧凑清单表）/ demo_stub（前端原型尚未接入真实后端导致的静态桩/待研发定义逻辑，**不计分且不计入维度问题数**，收拢至底部紧凑清单表）/ tech_upgrade（当前体验尚可接受，但底层技术有更优雅方式可带来更好体验的技术升级建议，需研发工程师分析决策，**不计分且不计入维度问题数**，收拢至底部紧凑清单表）。",
+    "issues[].evidence_ledger_id": "【使用 --ledger 时，P2 与 flow 类问题必填；其余类型可选】绑定 ledger.json 中已完成的实证条目 ID（字符串如 \"p2-001\" 或数组如 [\"p2-001\", \"p6-002\"]）。要求对应条目存在且 status=done；P2 问题至少须关联一条 label 含 I（I / R+I / S+I）的交互实证条目，否则校验拦截。"
   },
   "project": "",
   "scenario": "",
@@ -30,6 +31,7 @@
       "dimensions": [],
       "severity": "",
       "root_cause": "",
+      "evidence_ledger_id": "",
       "confidence_text": "高置信",
       "title": "",
       "related_task": "",
@@ -52,11 +54,7 @@
     "dim3_intent": "排查通用 UX 交互原则、表单校验、防错及状态反馈合规性",
     "dim3_content": "",
     "dim3_result": "未显式走查",
-    "dim3_explanation": "",
-    "dim4_intent": "扫描全状态矩阵、极端临界数据与环境自适应能力",
-    "dim4_content": "",
-    "dim4_result": "未显式走查",
-    "dim4_explanation": ""
+    "dim3_explanation": ""
   },
   "hypotheses": []
 }
