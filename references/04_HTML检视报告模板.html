@@ -260,6 +260,9 @@
                 grid-template-columns: 1fr;
             }
         }
+        .issue-evidence-grid.no-media {
+            grid-template-columns: 1fr;
+        }
 
         .image-caption {
             color: var(--text-dim);
@@ -295,8 +298,9 @@
         .tag-defense-downgraded { background: rgba(210, 153, 34, 0.15); color: var(--accent-warning); border: 1px solid var(--accent-warning); }
         .tag-defense-rejected { background: rgba(248, 81, 73, 0.15); color: var(--accent-error); border: 1px solid var(--accent-error); }
 
-        /* 归因标签：需求/体验缺陷 / 样本数据（不计分）/ 原型待定义（不计分）/ 技术升级建议（不计分）/ 视觉打磨 */
+        /* 归因标签：需求/体验缺陷 / 高维方案跃升（不计分）/ 样本数据（不计分）/ 原型待定义（不计分）/ 技术升级建议（不计分）/ 视觉打磨 */
         .tag-root-flow { background: rgba(58, 134, 255, 0.12); color: var(--accent-info); border: 1px solid var(--accent-info); }
+        .tag-root-vision-upgrade { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.75); }
         .tag-root-sample { background: rgba(139, 148, 158, 0.12); color: var(--text-dim); border: 1px dashed var(--text-dim); }
         .tag-root-demo-stub { background: rgba(210, 153, 34, 0.10); color: var(--accent-warning); border: 1px dashed rgba(210, 153, 34, 0.65); }
         .tag-root-tech-upgrade { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px dashed rgba(56, 189, 248, 0.7); }
@@ -351,6 +355,84 @@
         .tier-section-header.tier-polish h2 {
             border-left-color: var(--accent-dim);
             font-size: 18px;
+        }
+        .tier-section-header.tier-vision h2 {
+            border-left-color: #a78bfa;
+            font-size: 20px;
+        }
+
+        /* 维度 2 · 方案体验提质建议（不计分）专属卡片区 */
+        .vision-upgrade-section {
+            margin-top: 40px;
+            margin-bottom: 40px;
+        }
+        .vision-upgrade-section h2 {
+            color: #fff;
+            font-size: 20px;
+            margin: 0 0 8px 0;
+            border-left: 4px solid #a78bfa;
+            padding-left: 10px;
+        }
+        .vision-section-sub {
+            margin: 0 0 20px 0;
+            color: var(--text-dim);
+            font-size: 13px;
+        }
+        .vision-card {
+            background: linear-gradient(135deg, rgba(131, 56, 236, 0.08) 0%, rgba(56, 189, 248, 0.05) 100%);
+            border: 1px solid rgba(167, 139, 250, 0.42);
+            border-radius: 16px;
+            padding: 26px 28px;
+            margin-bottom: 24px;
+            box-shadow: 0 8px 28px rgba(13, 17, 23, 0.35);
+        }
+        .vision-card-title {
+            margin: 0 0 18px 0;
+            font-size: 19px;
+            color: #fff;
+            line-height: 1.45;
+        }
+        .vision-card-grid {
+            display: grid;
+            grid-template-columns: minmax(260px, 1.05fr) minmax(320px, 1.35fr);
+            gap: 24px;
+            align-items: start;
+        }
+        .vision-card-grid.no-media {
+            grid-template-columns: 1fr;
+        }
+        .vision-img-wrapper {
+            width: 100%;
+            border-radius: 12px;
+            overflow: hidden;
+            border: 1px solid rgba(167, 139, 250, 0.32);
+            cursor: zoom-in;
+            background: rgba(0, 0, 0, 0.25);
+            margin-bottom: 10px;
+        }
+        .vision-img-wrapper img {
+            width: 100%;
+            display: block;
+            transition: transform 0.25s ease;
+        }
+        .vision-img-wrapper:hover img {
+            transform: scale(1.015);
+        }
+        .vision-solution-box {
+            background: rgba(167, 139, 250, 0.09);
+            border-left: 3px solid #a78bfa;
+            border-radius: 8px;
+            padding: 14px 16px;
+        }
+        .vision-solution-box h4 {
+            margin: 0 0 8px 0;
+            color: #ddd6fe;
+            font-size: 14px;
+        }
+        @media (max-width: 768px) {
+            .vision-card-grid {
+                grid-template-columns: 1fr;
+            }
         }
         .tier-section-header .tier-sub {
             color: var(--text-dim);
@@ -726,9 +808,22 @@
         .hypothesis-section h2 {
             color: #fff;
             font-size: 20px;
-            margin-bottom: 20px;
+            margin: 0 0 8px 0;
             border-left: 4px solid var(--text-dim);
             padding-left: 10px;
+        }
+        .hypothesis-section-sub {
+            margin: 0 0 20px 0;
+            color: var(--text-dim);
+            font-size: 13px;
+        }
+        .hypothesis-section .sample-issue-section {
+            margin-top: 20px;
+            padding-top: 0;
+            border-top: none;
+        }
+        .hypothesis-section .sample-issue-section.is-first {
+            margin-top: 0;
         }
 
         .hypothesis-box {
@@ -1055,10 +1150,6 @@
                             {{TRIED_PATH}}
                         </div>
                         <div class="issue-field">
-                            <h4>替代路径检查</h4>
-                            {{ALTERNATIVE_PATH_CHECK}}
-                        </div>
-                        <div class="issue-field">
                             <h4>问题描述</h4>
                             {{DESCRIPTION}}
                         </div>
@@ -1076,16 +1167,60 @@
             <!-- ISSUE_LIST_END -->
         </div>
 
-        <!-- 若无待验证假设，可整体移除此区域 -->
+        <!-- 若无维度 2 高维设计建议，自动整体移除此区域 -->
+        <section class="vision-upgrade-section">
+            <h2>方案体验提质建议（不计分）</h2>
+            <p class="vision-section-sub">用于存放维度 2 检视产出的高维方案设计与范式重构建议（当前方案主流程可用，但从产品愿景与架构视角存在显著降维/跃升空间，不参与评分扣分）</p>
+            <!-- VISION_UPGRADE_LIST_START -->
+            <div class="vision-card">
+                <div class="tag-group">
+                    <span class="issue-tag tag-scenario">{{VISION_SCENARIO_TAG}}</span>
+                    <span class="issue-tag tag-dimension">维度 2：产品理念契合度</span>
+                    <span class="issue-tag tag-root-vision-upgrade">方案体验提质建议 · 不计分</span>
+                    <span class="issue-tag tag-confidence">{{VISION_CONFIDENCE_TEXT}}</span>
+                </div>
+                <h3 class="vision-card-title">{{VISION_TITLE}}</h3>
+                <div class="vision-card-grid">
+                    <div class="issue-evidence-media">
+                        <div class="vision-img-wrapper" onclick="openLightbox('{{VISION_IMG_URL}}')">
+                            <img src="{{VISION_IMG_URL}}" alt="现状界面参考截图">
+                        </div>
+                        <p class="image-caption">{{VISION_IMAGE_CAPTION}}</p>
+                    </div>
+                    <div class="issue-detail-panel">
+                        <div class="issue-field">
+                            <h4>对应业务 Job / 核心任务</h4>
+                            {{VISION_RELATED_TASK}}
+                        </div>
+                        <div class="issue-field">
+                            <h4>现状方案诊断（Before · 认知税与操作税）</h4>
+                            {{VISION_DESCRIPTION}}
+                        </div>
+                        <div class="issue-field">
+                            <h4>体验跃升价值</h4>
+                            {{VISION_BUSINESS_IMPACT}}
+                        </div>
+                        <div class="vision-solution-box">
+                            <h4>高维重构建议（After · 范式演进方案）</h4>
+                            {{VISION_SOLUTION}}
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <!-- VISION_UPGRADE_LIST_END -->
+        </section>
+
+        <!-- 若无待验证问题且无 Demo Mock/待定义事项，自动整体移除此区域 -->
         <section class="hypothesis-section">
-            <h2>观察备注 / 待验证假设</h2>
+            <h2>观察备注 / 待验证问题（不计分）</h2>
+            <p class="hypothesis-section-sub">用于收录拿不准的待验证未准入问题，以及 Demo 环境的 Mock 样本数据、原型静态桩与技术升级建议（均不参与评分扣分）</p>
             <div class="hypothesis-box">
                 <!-- HYPOTHESIS_LIST_START -->
                 <div class="hypothesis-card">
                     <div class="issue-field-grid">
                         <div>
                             <div class="tag-group">
-                                <span class="issue-tag tag-confidence">待验证假设</span>
+                                <span class="issue-tag tag-confidence">待验证问题</span>
                                 <span class="issue-tag tag-dimension">{{HYPOTHESIS_DIMENSION_TAG}}</span>
                             </div>
                             <h3 class="hypothesis-title">{{HYPOTHESIS_TITLE}}</h3>
@@ -1095,7 +1230,7 @@
                             <div class="issue-evidence-grid">
                                 <div class="issue-evidence-media">
                                     <div class="issue-img-wrapper" onclick="openLightbox('{{HYPOTHESIS_IMG_URL}}')">
-                                        <img src="{{HYPOTHESIS_IMG_URL}}" alt="待验证假设截图">
+                                        <img src="{{HYPOTHESIS_IMG_URL}}" alt="待验证问题截图">
                                     </div>
                                     <p class="image-caption">{{HYPOTHESIS_IMAGE_CAPTION}}</p>
                                 </div>
@@ -1113,6 +1248,9 @@
                 </div>
                 <!-- HYPOTHESIS_LIST_END -->
             </div>
+            <!-- PENDING_DEFINITION_START -->
+            <!-- Demo 样本数据、原型待定义与技术升级建议清单（有数据时自动渲染） -->
+            <!-- PENDING_DEFINITION_END -->
         </section>
 
         <section class="scoring-rules">
@@ -1148,6 +1286,13 @@
                         <td>最多扣10分（累计封顶）</td>
                         <td><strong>细节瑕疵</strong>：纯视觉/文案细节，仅影响界面美观或极少数场景，不影响功能决策与任何任务流程，通常需要专业视角才能察觉。</td>
                         <td>对齐/间距瑕疵、动效微调、极端边缘场景。</td>
+                    </tr>
+                    <tr>
+                        <td><strong>方案体验提质建议</strong><br><span style="font-size:11px;color:var(--text-dim);">(vision_upgrade)</span></td>
+                        <td>不扣分</td>
+                        <td>—</td>
+                        <td><strong>维度 2 高维设计建议</strong>：当前方案逻辑完整、能正常跑通，但从产品愿景与资深 UX 架构视角存在更简洁或更具前瞻性的高维重构方向（Before &rarr; After），独立呈现在「方案体验提质建议（不计分）」分类下供产品与设计评估演进，不计入缺陷扣分。</td>
+                        <td>对象模型重聚、配置范式降维、就地处置闭环、叙事化异常收敛、策略模拟预检。</td>
                     </tr>
                 </tbody>
             </table>
