@@ -39,15 +39,22 @@
         header {
             display: flex;
             justify-content: space-between;
-            align-items: center;
+            align-items: flex-start;
+            gap: 28px;
             border-bottom: 1px solid var(--border-color);
-            padding-bottom: 20px;
-            margin-bottom: 40px;
+            padding-bottom: 24px;
+            margin-bottom: 36px;
+        }
+
+        .header-info {
+            flex: 1;
+            min-width: 0;
         }
 
         .header-info h1 {
             margin: 0;
             font-size: 28px;
+            line-height: 1.3;
             background: linear-gradient(90deg, #fff, #8b949e);
             -webkit-background-clip: text;
             background-clip: text;
@@ -55,20 +62,47 @@
             color: transparent;
         }
 
-        .header-info p {
+        .header-meta {
+            margin: 14px 0 0 0;
+            display: grid;
+            grid-template-columns: auto minmax(0, 1fr);
+            gap: 6px 14px;
+            font-size: 13px;
+            line-height: 1.6;
+        }
+
+        .header-meta dt {
             color: var(--text-dim);
-            margin: 5px 0 0 0;
+            font-weight: 500;
+            white-space: nowrap;
+        }
+
+        .header-meta dd {
+            margin: 0;
+            color: var(--text-main);
+            word-break: break-word;
         }
 
         .score-badge {
+            flex-shrink: 0;
             background: var(--card-bg);
             border: 1px solid var(--accent-primary);
-            padding: 10px 20px;
+            padding: 14px 24px;
             border-radius: 12px;
             text-align: center;
             position: relative;
-            min-width: 140px;
+            min-width: 156px;
             transition: all 0.3s ease;
+        }
+
+        @media (max-width: 768px) {
+            header {
+                flex-direction: column;
+                align-items: stretch;
+            }
+            .score-badge {
+                align-self: flex-start;
+            }
         }
 
         .score-badge.has-defense {
@@ -123,11 +157,80 @@
             letter-spacing: 0.5px;
         }
 
+        .summary-overview {
+            margin-bottom: 40px;
+        }
+
         .summary-grid {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
             gap: 20px;
-            margin-bottom: 40px;
+            margin-bottom: 0;
+        }
+
+        .non-scored-strip {
+            margin-top: 14px;
+            padding: 10px 16px;
+            border-radius: 10px;
+            background: rgba(255, 255, 255, 0.02);
+            border: 1px solid var(--border-color);
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            font-size: 12px;
+        }
+
+        .non-scored-strip-label {
+            color: var(--text-dim);
+            font-weight: 500;
+            margin-right: 4px;
+        }
+
+        .non-scored-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 12px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 500;
+            text-decoration: none;
+            transition: background 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+        }
+
+        .non-scored-pill:hover {
+            transform: translateY(-1px);
+        }
+
+        .non-scored-pill.pill-vision {
+            background: rgba(167, 139, 250, 0.12);
+            color: #c4b5fd;
+            border: 1px solid rgba(167, 139, 250, 0.45);
+        }
+
+        .non-scored-pill.pill-vision:hover {
+            background: rgba(167, 139, 250, 0.2);
+        }
+
+        .non-scored-pill.pill-demo {
+            background: rgba(210, 153, 34, 0.1);
+            color: #e3b341;
+            border: 1px solid rgba(210, 153, 34, 0.4);
+        }
+
+        .non-scored-pill.pill-demo:hover {
+            background: rgba(210, 153, 34, 0.18);
+        }
+
+        .non-scored-pill.pill-hyp {
+            background: rgba(139, 148, 158, 0.1);
+            color: var(--text-main);
+            border: 1px solid rgba(139, 148, 158, 0.4);
+        }
+
+        .non-scored-pill.pill-hyp:hover {
+            background: rgba(139, 148, 158, 0.18);
         }
 
         .summary-card {
@@ -387,6 +490,9 @@
             box-shadow: 0 8px 28px rgba(13, 17, 23, 0.35);
         }
         .vision-card-title {
+            display: flex;
+            align-items: baseline;
+            gap: 10px;
             margin: 0 0 18px 0;
             font-size: 19px;
             color: #fff;
@@ -439,30 +545,125 @@
             font-size: 13px;
         }
 
-        /* 紧凑缩略图按钮（用于体验打磨表 & Demo 待定义清单表内点开看原图，不占大屏） */
-        .compact-thumb-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            margin-top: 6px;
-            padding: 3px 9px;
-            background: rgba(58, 134, 255, 0.1);
-            border: 1px solid rgba(58, 134, 255, 0.35);
-            border-radius: 6px;
-            color: var(--accent-info);
-            font-size: 11px;
-            cursor: zoom-in;
-            user-select: none;
+        /* 表格内独立「现场截图」缩略图列（用于 P4 紧凑表 & Demo 待定义清单表，点击直接灯箱放大） */
+        .table-thumb-cell {
+            width: 176px;
+            min-width: 156px;
         }
-        .compact-thumb-btn:hover {
-            background: rgba(58, 134, 255, 0.2);
+        .table-thumb-wrapper {
+            position: relative;
+            width: 164px;
+            aspect-ratio: 16 / 10;
+            background: #000;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            overflow: hidden;
+            cursor: zoom-in;
+            transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+        }
+        .table-thumb-wrapper:hover {
+            border-color: var(--accent-info);
+            transform: translateY(-1px);
+            box-shadow: 0 4px 14px rgba(58, 134, 255, 0.22);
+        }
+        .table-thumb-wrapper img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            object-position: top center;
+            display: block;
+        }
+        .table-thumb-zoom-hint {
+            position: absolute;
+            right: 6px;
+            bottom: 6px;
+            padding: 1px 6px;
+            border-radius: 4px;
+            background: rgba(11, 14, 20, 0.78);
+            color: #e6edf3;
+            font-size: 10px;
+            line-height: 1.5;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            opacity: 0.85;
+            pointer-events: none;
+        }
+        .table-thumb-wrapper:hover .table-thumb-zoom-hint {
+            opacity: 1;
+            background: rgba(58, 134, 255, 0.88);
+            border-color: transparent;
+        }
+        .table-thumb-empty {
+            width: 164px;
+            aspect-ratio: 16 / 10;
+            border: 1px dashed var(--border-color);
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.02);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--text-dim);
+            font-size: 11px;
+            text-align: center;
+            padding: 8px;
+            box-sizing: border-box;
         }
 
-        /* Demo 样本数据与原型待定义清单：紧凑折叠表格，彻底告别大屏卡片刷屏 */
-        .sample-issue-section {
+        /* 统一问题编号徽章（便于直接按编号指派 AI 修改） */
+        .issue-index-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            padding: 1px 9px;
+            border-radius: 6px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 14px;
+            font-weight: 700;
+            letter-spacing: 0.3px;
+            line-height: 1.45;
+        }
+        .issue-index-badge.idx-core {
+            background: rgba(210, 153, 34, 0.16);
+            color: #f0b429;
+            border: 1px solid rgba(210, 153, 34, 0.5);
+        }
+        .issue-index-badge.idx-vision {
+            background: rgba(167, 139, 250, 0.16);
+            color: #d8b4fe;
+            border: 1px solid rgba(167, 139, 250, 0.5);
+        }
+        .issue-index-badge.idx-hyp {
+            background: rgba(139, 148, 158, 0.16);
+            color: #c9d1d9;
+            border: 1px solid rgba(139, 148, 158, 0.45);
+        }
+        .table-index-badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 6px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 12px;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+        .table-index-badge.idx-polish {
+            background: rgba(131, 56, 236, 0.16);
+            color: #c4b5fd;
+            border: 1px solid rgba(131, 56, 236, 0.45);
+        }
+        .table-index-badge.idx-demo {
+            background: rgba(210, 153, 34, 0.12);
+            color: #e3b341;
+            border: 1px solid rgba(210, 153, 34, 0.4);
+        }
+
+        /* Demo 样本数据与原型待定义清单：独立区块（位于观察备注/待验证问题上方） */
+        .pending-definition-section {
             margin-top: 40px;
-            padding-top: 26px;
-            border-top: 1px dashed var(--border-color);
+            margin-bottom: 40px;
+        }
+        .sample-issue-section {
+            margin-top: 0;
         }
         .sample-details-box {
             background: rgba(255, 255, 255, 0.015);
@@ -602,9 +803,13 @@
         }
 
         .issue-title {
+            display: flex;
+            align-items: baseline;
+            gap: 10px;
             font-size: 20px;
             margin: 0 0 15px 0;
             color: #fff;
+            line-height: 1.45;
         }
 
         .issue-description {
@@ -861,9 +1066,13 @@
         }
 
         .hypothesis-title {
+            display: flex;
+            align-items: baseline;
+            gap: 10px;
             color: #fff;
             font-size: 18px;
             margin: 0 0 12px 0;
+            line-height: 1.45;
         }
 
         .hypothesis-description {
@@ -1030,7 +1239,7 @@
         <header>
             <div class="header-info">
                 <h1>{{PROJECT_NAME}}</h1>
-                <p>检视场景：{{SCENARIO}} | 测试角色：{{PERSONA}} | 日期：{{DATE}}</p>
+                {{HEADER_META_HTML}}
             </div>
             <div class="score-badge{{SCORE_BADGE_CLASS}}">
                 <span class="label">{{SCORE_LABEL}}</span>
@@ -1042,19 +1251,22 @@
             </div>
         </header>
 
-        <section class="summary-grid">
-            <div class="summary-card p2">
-                <span class="count">{{P2_COUNT}}</span>
-                <span class="label">较重问题 (P2)</span>
+        <section class="summary-overview">
+            <div class="summary-grid">
+                <div class="summary-card p2">
+                    <span class="count">{{P2_COUNT}}</span>
+                    <span class="label">较重问题 (P2)</span>
+                </div>
+                <div class="summary-card p3">
+                    <span class="count">{{P3_COUNT}}</span>
+                    <span class="label">轻微问题 (P3)</span>
+                </div>
+                <div class="summary-card p4">
+                    <span class="count">{{P4_COUNT}}</span>
+                    <span class="label">体验瑕疵 (P4)</span>
+                </div>
             </div>
-            <div class="summary-card p3">
-                <span class="count">{{P3_COUNT}}</span>
-                <span class="label">轻微问题 (P3)</span>
-            </div>
-            <div class="summary-card p4">
-                <span class="count">{{P4_COUNT}}</span>
-                <span class="label">体验瑕疵 (P4)</span>
-            </div>
+            {{NON_SCORED_STRIP_HTML}}
         </section>
 
         <!-- 三大维度定性结论 -->
@@ -1132,7 +1344,7 @@
                     <span class="issue-tag tag-{{SEVERITY}}">{{SEVERITY_TEXT}}</span>
                     <span class="issue-tag tag-confidence">{{CONFIDENCE_TEXT}}</span>
                 </div>
-                <h3 class="issue-title">{{TITLE}}</h3>
+                <h3 class="issue-title"><span class="issue-index-badge idx-core">{{ISSUE_NUM}}</span><span>{{TITLE}}</span></h3>
                 <div class="issue-evidence-grid">
                     <div class="issue-evidence-media">
                         <div class="issue-img-wrapper" onclick="openLightbox('{{IMG_URL}}')">
@@ -1142,22 +1354,18 @@
                     </div>
                     <div class="issue-detail-panel">
                         <div class="issue-field">
-                            <h4>对应任务</h4>
-                            {{RELATED_TASK}}
+                            <h4>问题描述</h4>
+                            {{DESCRIPTION}}
                         </div>
                         <div class="issue-field">
                             <h4>已尝试路径</h4>
                             {{TRIED_PATH}}
                         </div>
                         <div class="issue-field">
-                            <h4>问题描述</h4>
-                            {{DESCRIPTION}}
-                        </div>
-                        <div class="issue-field">
                             <h4>业务影响</h4>
                             {{BUSINESS_IMPACT}}
                         </div>
-                        <div class="issue-field">
+                        <div class="solution-box">
                             <h4>建议改进方案</h4>
                             {{SOLUTION}}
                         </div>
@@ -1168,7 +1376,7 @@
         </div>
 
         <!-- 若无维度 2 高维设计建议，自动整体移除此区域 -->
-        <section class="vision-upgrade-section">
+        <section id="section-vision-upgrade" class="vision-upgrade-section">
             <h2>方案体验提质建议（不计分）</h2>
             <p class="vision-section-sub">用于存放维度 2 检视产出的高维方案设计与范式重构建议（当前方案主流程可用，但从产品愿景与架构视角存在显著降维/跃升空间，不参与评分扣分）</p>
             <!-- VISION_UPGRADE_LIST_START -->
@@ -1179,7 +1387,7 @@
                     <span class="issue-tag tag-root-vision-upgrade">方案体验提质建议 · 不计分</span>
                     <span class="issue-tag tag-confidence">{{VISION_CONFIDENCE_TEXT}}</span>
                 </div>
-                <h3 class="vision-card-title">{{VISION_TITLE}}</h3>
+                <h3 class="vision-card-title"><span class="issue-index-badge idx-vision">{{VISION_NUM}}</span><span>{{VISION_TITLE}}</span></h3>
                 <div class="vision-card-grid">
                     <div class="issue-evidence-media">
                         <div class="vision-img-wrapper" onclick="openLightbox('{{VISION_IMG_URL}}')">
@@ -1188,10 +1396,6 @@
                         <p class="image-caption">{{VISION_IMAGE_CAPTION}}</p>
                     </div>
                     <div class="issue-detail-panel">
-                        <div class="issue-field">
-                            <h4>对应业务 Job / 核心任务</h4>
-                            {{VISION_RELATED_TASK}}
-                        </div>
                         <div class="issue-field">
                             <h4>现状方案诊断（Before · 认知税与操作税）</h4>
                             {{VISION_DESCRIPTION}}
@@ -1210,10 +1414,17 @@
             <!-- VISION_UPGRADE_LIST_END -->
         </section>
 
-        <!-- 若无待验证问题且无 Demo Mock/待定义事项，自动整体移除此区域 -->
-        <section class="hypothesis-section">
+        <!-- 若无 Demo Mock/原型待定义/技术升级建议事项，自动整体移除此区域（位于观察备注/待验证问题上方） -->
+        <section id="section-pending-definition" class="pending-definition-section">
+            <!-- PENDING_DEFINITION_START -->
+            <!-- Demo 样本数据、原型待定义与技术升级建议清单（有数据时自动渲染） -->
+            <!-- PENDING_DEFINITION_END -->
+        </section>
+
+        <!-- 若无待验证问题，自动整体移除此区域（位于 Demo 样本数据与原型待定义清单下方） -->
+        <section id="section-hypothesis" class="hypothesis-section">
             <h2>观察备注 / 待验证问题（不计分）</h2>
-            <p class="hypothesis-section-sub">用于收录拿不准的待验证未准入问题，以及 Demo 环境的 Mock 样本数据、原型静态桩与技术升级建议（均不参与评分扣分）</p>
+            <p class="hypothesis-section-sub">用于收录拿不准的待验证未准入问题（待产品 / 研发确认边界，不参与评分扣分）</p>
             <div class="hypothesis-box">
                 <!-- HYPOTHESIS_LIST_START -->
                 <div class="hypothesis-card">
@@ -1223,7 +1434,7 @@
                                 <span class="issue-tag tag-confidence">待验证问题</span>
                                 <span class="issue-tag tag-dimension">{{HYPOTHESIS_DIMENSION_TAG}}</span>
                             </div>
-                            <h3 class="hypothesis-title">{{HYPOTHESIS_TITLE}}</h3>
+                            <h3 class="hypothesis-title"><span class="issue-index-badge idx-hyp">{{HYPOTHESIS_NUM}}</span><span>{{HYPOTHESIS_TITLE}}</span></h3>
                             <div class="hypothesis-description">
                                 {{HYPOTHESIS_DESCRIPTION}}
                             </div>
@@ -1248,9 +1459,6 @@
                 </div>
                 <!-- HYPOTHESIS_LIST_END -->
             </div>
-            <!-- PENDING_DEFINITION_START -->
-            <!-- Demo 样本数据、原型待定义与技术升级建议清单（有数据时自动渲染） -->
-            <!-- PENDING_DEFINITION_END -->
         </section>
 
         <section class="scoring-rules">
