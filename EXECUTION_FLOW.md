@@ -16,7 +16,7 @@ description: 设计检视执行流程单（Execution Runbook）—— SKILL.md �
 > **AI 必须在每次检视任务开始时同时加载两份文档**，以本文件为行动主线逐步推进；遇到规则细节、定级标准、枚举白名单时，查阅 `SKILL.md` 对应章节。
 >
 > - 🔒 **首轮必出维度卡片并停下等确认（零动作硬拦截）**：收到检视任务后，**严禁先行调用任何浏览器、终端探活、源码读取或账本工具**（仅允许读取本技能规范文档本身）；必须先按 Step 0.2 输出完整 3 大维度选择卡片并**立即结束本轮回复**，等待用户明确回复确认后方可继续。
-> - 🔒 **无真实浏览器不检视（不支持静态代码分析降级）**：穷尽全部浏览器通道仍不可用时，立即按 Step 0.4 输出【任务失败诊断与处理建议卡片】并终止任务，**严禁读源码编造任何静态报告**。
+> - 🔒 **无真实浏览器不检视（不支持静态代码分析降级）**：穷尽全部浏览器通道仍不可用时，立即按 Step 0.4 输出【任务失败诊断与处理建议卡片】并终止任务，**严禁读源码编造任何静态报告，严禁在失败卡片中主动提议「静态评审替代版」，亦严禁冒用 `Design Review` 技能名义或三维框架产出无浏览器的静态替代报告**。
 > - 🔒 **用户指定通道绝对优先（`L0 Override`）**：用户指定了浏览器路径/`.app` 包、调试端口、内置浏览器或外部浏览器 Skill/MCP 时，优先定向查询该目标；不可用时留痕告知并自动回落标准五级探测链。
 > - 🔒 **单源编译锁死报告样式（严禁手写 HTML/MD）**：唯一合法出报告动作是填报 `issues.json` 并运行 `python3 scripts/report_builder.py`（严禁 AI 直接用 `Write/Edit` 手写 `.html` 或 `.md` 报告）。
 
@@ -86,7 +86,7 @@ description: 设计检视执行流程单（Execution Runbook）—— SKILL.md �
 
 **第一步：Frieren Design 沙箱平台优先识别（第一优先级 · 90%+ 高频主通道）**
 - [ ] **首要检查**当前环境是否属于 **Frieren Design**（系统角色含 `Frieren Design`，或工具列表挂载 `frieren_preview_*` / `frieren_workspace_*` MCP 工具如 `preview_get_context` / `workspace_register_artifact`）：
-  - **命中（且用户未在指令中显式覆写其他浏览器通道）** → 立即读取并执行 `references/05_Frieren平台适配规程.md`（调用 `preview_get_context` 取 `networkUrls` + 执行 `node <skill目录>/scripts/frieren_bootstrap.mjs prepare` 初始化 `@sparticuz/chromium` + 用 workspace 内 `playwright-core` 按严格 5 参数/常规 Chrome UA/代理/`1440×900 @DPR 1` 启动唯一会话），直接进入 **Step 0.4.1 视口闸门**；若启动或预览失败直接按第四步输出 §0.2 诊断卡并终止
+  - **命中（且用户未在指令中显式覆写其他浏览器通道）** → 立即读取并执行 `references/05_Frieren平台适配规程.md`（调用 `preview_get_context` 取 `networkUrls` + 执行 `node <skill目录>/scripts/frieren_bootstrap.mjs prepare` 初始化 `@sparticuz/chromium` + 用 workspace 内 `playwright-core` 按严格 5 参数/常规 Chrome UA/代理/`1440×900 @DPR 1` 启动唯一会话），直接进入 **Step 0.4.1 视口闸门**；若启动或预览失败直接按第五步输出 §0.2 诊断卡并终止
   - **未命中（非 Frieren 环境）** → 严禁读取该适配文档，直接进入下方第二步 `L0 用户显式指定通道`
 
 **第二步：检查 `L0 用户显式指定通道`（用户显式指定优先）**
@@ -107,16 +107,22 @@ description: 设计检视执行流程单（Execution Runbook）—— SKILL.md �
 - [ ] **Channel B（附着本机已有 CDP 调试端口 Attach）**：
   - 若存在 `DR_CDP_URL` 或本地常用调试端口（如 `9222`）有活跃实例，执行 `python3 scripts/browser_runner.py probe --cdp-url 9222` → 成功即 **命中 Channel B**
 - [ ] **Channel C（环境已挂载的独立窗口浏览器通道 / MCP / 浏览器类 Skill）**：
-  - 检查已连通的外部浏览器通道（如 `external_browser_*`）、Playwright MCP、Chrome DevTools MCP、`browser_subagent` 或宿主已安装的 `agent-browser` / `playwright-cli` Skill，满足三原语且最小探活通过即 **命中 Channel C**
+  - 检查已连通的外部浏览器通道（如 `external_browser_*`、OpenAI Codex/ChatGPT 桌面端 `@Chrome` 伴随扩展通道）、Playwright MCP、Chrome DevTools MCP、`browser_subagent` 或宿主已安装的 `agent-browser` / `playwright-cli` Skill，满足三原语且最小探活通过即 **命中 Channel C**
 - [ ] **Channel D（本机已预装的 Playwright / Puppeteer / Selenium / Safari WebDriver）**：
   - 检查本地 Python/Node 已预装驱动（含无 Chrome 环境下的 Safari/Firefox 驱动兜底），最小探活通过即 **命中 Channel D**
-- [ ] **Channel E（Agent / IDE 内置浏览器视图，必须检索 `ToolSearch` 延迟工具）**：
-  - 检查原生工具与 `ToolSearch` 延迟加载目录（加载 `BrowserNavigate`、`BrowserSnapshot`、`BrowserClick`、`BrowserFill`、`BrowserTakeScreenshot` 等 `Browser*` 工具）并探活 → 成功即 **命中 Channel E**
+- [ ] **Channel E（Agent / IDE 内置浏览器视图，含 `ToolSearch` 延迟工具与 OpenAI 桌面端 In-App Browser）**：
+  - 检查原生内置浏览器工具、**OpenAI ChatGPT / Codex 桌面端内置浏览器（In-App Browser / `browser@openai-bundled`）与 Computer Use**，以及 `ToolSearch` 延迟加载目录（加载 `BrowserNavigate`、`BrowserSnapshot`、`BrowserClick`、`BrowserFill`、`BrowserTakeScreenshot` 等 `Browser*` 工具）并探活 → 成功即 **命中 Channel E**（⚠️ OpenAI 内置浏览器默认拦截 `file://`，探活必须用 `about:blank` 或本地 `http://127.0.0.1`）
 
-**第四步：全通道失败终止判定（严禁降级源码静态分析！）**
-- [ ] 若 Frieren 平台初始化/预览失败，或非 Frieren 环境穷尽 `L0` 与 `Channel A ~ E` **全部未探活成功**（或被检目标主入口 URL 连续重试 3 次仍无法打开）：
-  - **立即宣告本次检视任务失败并终止**，**绝对禁止**去读 HTML/Vue/JS 源码拼凑静态分析报告！
-  - 严格按 `SKILL.md §0.2` 标准模板输出 **【任务失败诊断与处理建议卡片】**：① 实测阻断原因（基于 `CHROME_EXITED` / `CDP_UNREACHABLE` / `NO_BROWSER_FOUND` 等真实错误码）；② `L0` + `Channel A~E` 六层已尝试举措完整留痕；③ 分场景可复制的用户处理建议（关闭安全沙箱重试 / 外部终端一行命令开 9222 端口附着 / 回复指定非标浏览器路径 / 挂载 MCP）。
+**第四步：本地 HTML 文件 / 聊天附件 `http://127.0.0.1` 预托管（规避 `file://` URL 策略拦截）**
+- [ ] 若被检对象是本地 `.html` 原型、用户直接拖拽上传的 `.html` 附件，或任一浏览器通道访问 `file://` 时报 URL 安全策略拦截（如 `Blocked browser navigation by Browser Use URL policy`）或本地 ES Module / CORS 异常：
+  - **严禁把 `file://` 拦截误判为“无可用浏览器”**！先在本地起一个临时静态 HTTP 服务（仅监听本机回环）：
+    `python3 -m http.server <空闲端口，如 18765> --bind 127.0.0.1 --directory "<HTML 所在目录>"`
+  - 将目标入口归一化为 `http://127.0.0.1:<端口>/<文件名>.html` 后重试已命中的浏览器通道（并在 **P8 收口阶段**停止该临时服务）。
+
+**第五步：全通道失败终止判定（严禁降级源码静态分析或提议静态替代版！）**
+- [ ] 若 Frieren 平台初始化/预览失败，或非 Frieren 环境穷尽 `L0` 与 `Channel A ~ E`（含本地 HTML `127.0.0.1` 预托管核查）**全部未探活成功**（或被检目标主入口 URL 连续重试 3 次仍无法打开）：
+  - **立即宣告本次检视任务失败并终止**，**绝对禁止**去读 HTML/Vue/JS 源码拼凑静态分析报告，**严禁**在失败卡片中主动提议「静态评审替代版」，亦**严禁**在用户追问下冒用 `Design Review` 技能名义/三维框架产出无浏览器的静态替代报告！
+  - 严格按 `SKILL.md §0.2` 标准模板输出 **【任务失败诊断与处理建议卡片】**：① 实测阻断原因（基于 `CHROME_EXITED` / `CDP_UNREACHABLE` / `NO_BROWSER_FOUND` / URL 策略拦截等真实错误）；② `L0` + `Channel A~E` + 本地 HTML 预托管全链路留痕；③ 分场景可复制的用户处理建议（ChatGPT/Codex 桌面端开启 In-App Browser 与本地 `127.0.0.1` 服务指引 / 关闭安全沙箱重试 / 外部终端一行命令开 9222 端口附着 / 回复指定非标浏览器路径 / 挂载 MCP）。
 
 ---
 
@@ -274,7 +280,7 @@ python3 scripts/ledger.py summary --dir …                                # 生
 
 ### □ P8 — 收口对账与会话关闭
 - [ ] 维度 3（若选）：核对激活子维度清单；维度 1（若选）：任务链路打勾
-- [ ] 关闭浏览器会话：常规环境执行 `python3 scripts/browser_runner.py stop`；**若为 Frieren Design 平台**，关闭 Playwright 浏览器会话并执行 `node <skill目录>/scripts/frieren_bootstrap.mjs cleanup --workspace "$(pwd)"` 彻底删除 `browser-tmp/` 临时目录
+- [ ] 关闭浏览器会话：常规环境执行 `python3 scripts/browser_runner.py stop`；**若为 Frieren Design 平台**，关闭 Playwright 浏览器会话并执行 `node <skill目录>/scripts/frieren_bootstrap.mjs cleanup --workspace "$(pwd)"` 彻底删除 `browser-tmp/` 临时目录；若在 Step 0.4 为本地 HTML 启动了临时 `python3 -m http.server`，一并停止清理
 - [ ] 运行账本门禁：`python3 scripts/ledger.py check --dir <任务目录>`（必须退出码 `0`）
 
 ### □ P9 — 高采纳价值过滤、归因定级与单源编译出报告

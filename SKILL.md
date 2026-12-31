@@ -19,7 +19,7 @@ description: 对安全及复杂 B 端产品界面原型/系统进行深度拟人
 >
 > **四条最高红线（任何模型、任何终端均不得突破）**：
 > 1. **首轮必出维度卡片并停下等确认（零动作硬拦截）**：收到设计检视任务后，**严禁先行调用任何浏览器、终端探活、源码读取或账本工具**（仅允许读取本技能规范文档本身）；必须先按 `§1.1` / `EXECUTION_FLOW.md Step 0.2` 输出完整的 3 大维度选择卡片，并**立即结束本轮回复（End Turn）**，等待用户明确回复确认后方可继续。
-> 2. **无真实浏览器不检视（不支持静态代码分析降级）**：本技能要求以“真人”视角在真实渲染的页面上点击、输入、悬停、查看反馈。**不设无浏览器的源码静态分析降级路径**——若穷尽全部浏览器通道仍不可用，立即宣告任务失败并输出诊断与处理建议，**严禁读源码编造报告**。
+> 2. **无真实浏览器不检视（不支持静态代码分析降级）**：本技能要求以“真人”视角在真实渲染的页面上点击、输入、悬停、查看反馈。**不设无浏览器的源码静态分析降级路径**——若穷尽全部浏览器通道仍不可用，立即宣告任务失败并输出诊断与处理建议，**严禁读源码编造报告，严禁在失败卡片中主动提议「静态评审替代版」，亦严禁冒用 `Design Review` 技能名义或三维框架产出无浏览器的静态替代报告**。
 > 3. **用户指定通道绝对优先（`L0 Override`）**：若用户指令中显式指定了浏览器路径/应用包、调试端口、内置浏览器或某个外部浏览器技能（Skill）/MCP，**无条件优先查询并探活用户指定方式**；仅当查询不到或探活失败时，留痕告知后自动回落至标准多级探测链。
 > 4. **单源编译锁死报告样式（严禁 AI 手写 HTML/MD 报告）**：所有检视报告 **100% 只能** 通过填写 `issues.json` 并调用 `python3 scripts/report_builder.py` 编译生成！**严禁 AI 使用 `Write` / `Edit` / Bash 直接手写或仿写 `.html` 报告文件**（AI 无需也不应读取 `references/04_HTML检视报告模板.html`，仅需按 `scripts/configs/_template_issues.json` 填报结构化数据）。
 
@@ -106,12 +106,26 @@ description: 对安全及复杂 B 端产品界面原型/系统进行深度拟人
 2. **Channel B —— 附着本机已打开的 CDP 调试端口（Attach 模式）**：
    - 若环境变量存在 `DR_CDP_URL`，或 Channel A 因沙箱拦截子进程启动失败但用户本机 `9222` 等常见调试端口已有浏览器在监听，运行 `python3 scripts/browser_runner.py probe --cdp-url 9222`。探活成功即命中（停止会话时仅解绑状态，绝不关闭用户的外部浏览器）。
 3. **Channel C —— 环境已挂载的独立窗口浏览器通道 / MCP / 浏览器类 Skill**：
-   - 检查当前环境中**已经现成可用**的：① 外部真实浏览器通道（如 Trae `external_browser_*`，仅探活已连通时可用）；② Playwright MCP（`browser_navigate` / `browser_click` 等）或 Chrome DevTools MCP（`chrome-devtools` / `devtools`）；③ `browser-use` / `Stagehand` / `browser_subagent` 或宿主已安装的 `agent-browser` / `playwright-cli` Skill。
+   - 检查当前环境中**已经现成可用**的：① 外部真实浏览器通道（如 Trae `external_browser_*`、OpenAI Codex/ChatGPT 桌面端 `@Chrome` 伴随扩展通道，仅探活已连通时可用）；② Playwright MCP（`browser_navigate` / `browser_click` 等）或 Chrome DevTools MCP（`chrome-devtools` / `devtools`）；③ `browser-use` / `Stagehand` / `browser_subagent` 或宿主已安装的 `agent-browser` / `playwright-cli` Skill。
    - 满足**三原语（导航打开 URL + 获取渲染截图/视觉快照 + 真实点击/输入/滚动交互）**且通过一次最小探测实证即命中。（若某 MCP 需 `npx` 联网拉包且当前网络不可达，视为不可用，直接转下一级）。
 4. **Channel D —— 本机已预装的自动化驱动（含非 Chromium 浏览器兜底）**：
    - 检查当前 Python 或 Node 运行时是否已预装好 `playwright` / `puppeteer` / `selenium`（含 macOS 原生 `safaridriver` 或 Firefox WebDriver，覆盖“终端无 Chrome 但有 Safari/Firefox”的场景）。已预装且最小探测通过即命中；未装则绝不安装，转 Channel E。
-5. **Channel E —— Agent / IDE 自带内嵌浏览器工具（窄视口兜底，含 `ToolSearch` 延迟工具检索）**：
-   - 检查 IDE 内嵌浏览器工具。**特别注意**：在 CodeBuddy 等采用延迟加载工具（Deferred Tools）的环境中，`BrowserNavigate`、`BrowserSnapshot`、`BrowserClick`、`BrowserFill`、`BrowserTakeScreenshot` 等内置浏览器工具初始折叠在 `ToolSearch` 目录中，**必须先检索 `ToolSearch` 目录并加载探活**，严禁未查 `ToolSearch` 就漏判为无内置浏览器！命中后必须严格执行 §0.3 视口闸门。
+5. **Channel E —— Agent / IDE 自带内嵌浏览器工具（窄视口兜底，含 `ToolSearch` 延迟工具检索与 OpenAI 桌面端内置浏览器）**：
+   - 检查当前 Agent / IDE 内嵌浏览器工具，覆盖两类常见形态：
+     - **延迟加载工具型（如 CodeBuddy 等 IDE）**：`BrowserNavigate`、`BrowserSnapshot`、`BrowserClick`、`BrowserFill`、`BrowserTakeScreenshot` 等内置浏览器工具初始折叠在 `ToolSearch` 目录中，**必须先检索 `ToolSearch` 目录并加载探活**，严禁未查 `ToolSearch` 就漏判为无内置浏览器；
+     - **客户端内置浏览器型（如 OpenAI ChatGPT / Codex 桌面端 In-App Browser / `browser@openai-bundled` 及桌面端 Computer Use）**：此类内置浏览器通常按安全策略**禁止直接打开 `file://` 本地文件路径**（仅放行 `http:` / `https:` / `about:blank`），探活时**一律用 `about:blank` 或本地 `http://127.0.0.1` 地址**，严禁因直接传 `file://` 触发 URL 策略拦截就误判为“无可用浏览器”。
+   - 命中后必须严格执行 §0.3 视口闸门。
+
+#### 第四步：本地 HTML 文件 / 聊天附件预托管规程（规避 `file://` URL 策略拦截，严禁误判为无浏览器）
+
+当被检对象为**本地单文件/多文件 `.html` 原型、用户直接拖拽上传的 `.html` 附件**，或任一浏览器通道在打开 `file://...` 时报 URL 安全策略拦截（如 OpenAI 桌面端 `Blocked browser navigation by Browser Use URL policy`）或本地 ES Module / CORS 加载异常时：
+1. **严禁直接判定为「浏览器不可用」**：先在本地拉起零依赖的轻量静态 HTTP 服务（仅绑定本机回环地址 `127.0.0.1`，不对外暴露）：
+   ```bash
+   python3 -m http.server <空闲端口，如 18765> --bind 127.0.0.1 --directory "<HTML 所在目录>"
+   ```
+   将目标入口归一化为 `http://127.0.0.1:<端口>/<文件名>.html`，再交由已命中的浏览器通道（含 OpenAI In-App Browser / `@Chrome` / `browser_runner.py` / MCP）打开并走查。
+2. **收口清理**：该临时静态 HTTP 服务必须在 **P8 收口阶段**随浏览器会话一并停止，避免残留后台进程。
+3. **纯云端附件容器边界**：若当前处于纯网页端/云端隔离容器（无桌面端内置浏览器、无本地 Chrome、亦无浏览器 MCP），即便起了容器内本地服务也无浏览器可连接，则按下方 `§0.2` 如实输出诊断卡片并指引用户切换至支持浏览器的桌面端/本地工作区。
 
 #### 🔍 `browser_runner.py` 启动失败的结构化归因表（实测错误码，严禁臆测）
 
@@ -130,13 +144,16 @@ description: 对安全及复杂 B 端产品界面原型/系统进行深度拟人
 
 当穷尽 **`L0`（若指定）与 `Channel A ~ E`** 仍无任何可用浏览器通道（或被检目标入口 URL 连续重试 3 次无法访问）时：
 
-1. **立即宣告本次任务失败并终止**，**严禁**退化为源码静态分析或生成无浏览器实证的报告。
+1. **立即宣告本次任务失败并终止（防诱导静态降级铁律）**：
+   - **严禁**退化为源码静态分析或生成无浏览器实证的报告；
+   - **严禁**在失败卡片或回复末尾向用户提议「是否改为静态代码评审替代版」来诱导降级（只提供可恢复真实浏览器的处理建议）；
+   - 即使用户在失败后主动要求“先帮我静态看下代码”，AI 也必须明确声明：**纯静态源码阅读已脱离本「设计检视（Design Review）」技能范围**，本技能任务已终止（不提供 Design Review 标题、三维结论框架、体验分或 P2-P4 定级），后续仅可作为普通代码走读对话处理。
 2. **探测留痕格式（缺一不可）**：每段必须明确标注 `ok(实测细节)` / `failed(error_code + 关键诊断)` / `absent(判定依据)`，严禁用一句“没有浏览器能力”敷衍。
 3. **向用户输出以下标准【任务失败诊断与处理建议卡片】**：
 
 ```markdown
 ❌ 【设计检视任务无法执行：未找到可用的浏览器走查通道】
-本技能要求以真实用户视角在渲染后的页面上执行点击、输入与反馈走查（不支持纯静态代码盲审）。当前环境所有浏览器通道均未探活成功，任务已终止。
+本技能要求以真实用户视角在渲染后的页面上执行点击、输入与反馈走查（不支持纯静态代码盲审或静态评审替代版）。当前环境所有浏览器通道均未探活成功，任务已终止。
 
 🔍 一、 任务无法执行的实测原因
 - 核心阻断原因：<按实测错误码据实说明，例如：当前 Agent 开启了系统安全沙箱，拦截了本地浏览器进程启动（CHROME_EXITED）及回环端口通信（CDP_UNREACHABLE），且当前环境未挂载浏览器 MCP 或内置浏览器工具>
@@ -146,19 +163,24 @@ description: 对安全及复杂 B 端产品界面原型/系统进行深度拟人
 - [L0 用户指定通道]：<未指定 ｜ 已定向探活〔XXX〕→ failed(具体报错)>
 - [Channel A 本机浏览器 + CDP]：`browser_runner.py detect/probe` → <failed(error_code, exit_code=..., stderr首行=...) ｜ absent(NO_BROWSER_FOUND)>
 - [Channel B 附着已有调试端口]：探测 `DR_CDP_URL` / `127.0.0.1:9222` → <absent(无活跃调试端口) ｜ failed(...)>
-- [Channel C 外部通道 / MCP / Skill]：检索环境工具与 Skill 列表 → <absent(未挂载浏览器 MCP 或可用浏览器 Skill)>
+- [Channel C 外部通道 / MCP / Skill]：检索环境工具与 Skill 列表 → <absent(未挂载浏览器 MCP、@Chrome 或可用浏览器 Skill)>
 - [Channel D 本地预装自动化驱动]：检查本地 Playwright / Puppeteer / Selenium → <absent(未预装)>
-- [Channel E IDE 内置浏览器工具]：检索原生工具与 `ToolSearch` 延迟工具目录 → <absent(无内置 Browser 工具)>
+- [Channel E Agent / IDE 内置浏览器]：检索原生工具、OpenAI 桌面端 In-App Browser 与 `ToolSearch` 延迟工具目录 → <absent(无内置 Browser 工具) ｜ failed(具体报错)>
+- [本地 HTML 预托管核查]：<不适用（非本地 HTML）｜ 已尝试 `127.0.0.1` 静态服务，仍无可用浏览器通道>
 
 💡 三、 建议您的处理方式（任选其一即可恢复执行）
-1. 【若因安全沙箱拦截进程或回环网络（`CHROME_EXITED` / `CDP_UNREACHABLE`）】：
+1. 【若您在 ChatGPT / Codex 客户端中直接上传了 HTML 附件或触发 `file://` 策略拦截】：
+   - 请确认使用**桌面客户端**并开启内置浏览器（In-App Browser / `@Chrome` 扩展 / Computer Use，企业账号请确认未被管理员禁用）；
+   - 不要直接以聊天附件或 `file://` 路径打开，请将 `.html` 放入本地工作目录，通过本地 HTTP 服务（如 `python3 -m http.server 8080 --bind 127.0.0.1`）暴露为 `http://127.0.0.1:8080/<文件名>.html` 后回复「用内置浏览器打开该地址继续检视」；
+   - 若您当前使用的是**网页版或纯云端附件会话**（无桌面内置浏览器），请换用支持浏览器的桌面客户端（Codex / Antigravity / Claude Code / Cursor / CodeBuddy / TRAE）或 **Frieren Design 平台**重新发起。
+2. 【若因安全沙箱拦截进程或回环网络（`CHROME_EXITED` / `CDP_UNREACHABLE`）】：
    - 方式 A：在当前 IDE/Agent 的「设置 → 安全中心」中临时关闭安全沙箱，然后回复「重试」；
    - 方式 B：在您自己的系统终端手动执行以下命令拉起带调试端口的浏览器，随后回复「连 9222 端口继续检视」：
      - macOS: `/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome --remote-debugging-port=9222 --user-data-dir=/tmp/dr-chrome`
      - Windows: `start chrome.exe --remote-debugging-port=9222 --user-data-dir=%TEMP%\dr-chrome`
-2. 【若您本机其实装有浏览器但位于自定义盘符/目录（`NO_BROWSER_FOUND`）】：
+3. 【若您本机其实装有浏览器但位于自定义盘符/目录（`NO_BROWSER_FOUND`）】：
    - 请直接在回复中告诉我浏览器位置，我将以最高优先级调用它，例如：「用 `D:\Apps\Chrome\chrome.exe` 进行检视」。
-3. 【若当前为无图形浏览器的远程服务器或容器】：
+4. 【若当前为无图形浏览器的远程服务器或容器】：
    - 请在环境中安装 Chromium / Google Chrome，或为当前 Agent 挂载 Playwright MCP / Chrome DevTools MCP 后重新发起。
 ```
 
@@ -567,7 +589,7 @@ AI 转换至 **资深体验架构师 / Principal UX Designer** 视角按三原�
 8. 在走查探测期间擅自在后台执行 `npm install / pip install / brew install` 安装软件包或浏览器扩展（命中 Frieren Design 沙箱平台按 `references/05_Frieren平台适配规程.md` 在临时目录 `browser-tmp/` 初始化内网预置 `@sparticuz/chromium` 并于 P8 清理的受控白名单除外）。
 9. 将 P3/P4 问题夸大定级为 P2（未通过 P2 四问反向辩驳，或把中置信、`polish`/`sample`/`demo_stub`/`tech_upgrade` 定为 P2）。
 10. 将 Design Review 写成前端 Code Review，在报告标题或正文中裸露 HTML/CSS/Vue/Alpine 代码标识符。
-11. **无浏览器通道强行静态盲审**：当所有浏览器通道均不可用（或被检主入口页连续 3 次打不开）时，未按 §0.2 宣告任务失败并输出诊断与处理建议卡片，反而去读源码拼凑静态分析报告。
+11. **无浏览器通道强行静态盲审或诱导静态降级**：当所有浏览器通道均不可用（或被检主入口页连续 3 次打不开）时，未按 §0.2 宣告任务失败并输出诊断与处理建议卡片，反而去读源码拼凑静态分析报告、主动向用户提议「静态评审替代版」、或冒用 `Design Review` 技能名义/三维框架产出无浏览器的静态替代报告；或遇到本地 `.html` / 附件触发 `file://` URL 策略拦截时，未先起 `http://127.0.0.1` 临时静态服务重试就草率误判为“无可用浏览器”。
 12. **无视用户 `L0` 显式指定通道**：用户指定了浏览器路径/`.app` 包、调试端口、内置浏览器或外部浏览器 Skill/MCP 时，未优先定向探活该目标而被默认系统浏览器截胡；或指定目标不可用时未留痕告知回退。
 13. **绕过编译器手写野生报告**：使用 `Write` / `Edit` / Bash 直接创建或手写 `.html` 或 `.md` 报告文件，或读取 `04_HTML检视报告模板.html` 自行仿写 HTML，或在 `report_builder.py` 校验报错时不修 JSON 而在聊天框默写 Markdown 交差。
 14. 在三大维度定性结论中擅自改写枚举词、使用同义词替换或附加百分比/自定义符号（必须 100% 精确等于白名单字符串）。

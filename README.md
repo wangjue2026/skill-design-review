@@ -64,8 +64,8 @@
 
 1. **Frieren Design 沙箱平台优先识别（第一优先级 · 90%+ 主用环境）**：检测到系统角色含 `Frieren Design` 或挂载 `frieren_preview_*` / `frieren_workspace_*` MCP 工具时，自动激活 `references/05_Frieren平台适配规程.md`（通过 `preview_get_context` 获取预览地址 + `scripts/frieren_bootstrap.mjs` 临时初始化内网 `@sparticuz/chromium` + workspace 内 `playwright-core` 走查 + P8 清理 `browser-tmp/` + P9 注册产物）。
 2. **`L0 用户显式指定通道`**：若用户显式指定了浏览器路径/`.app` 包、调试端口、内置浏览器或外部浏览器 Skill（如 `agent-browser` / `playwright-cli`）/ MCP，无条件优先查询并探活；查询不到则留痕告知并自动回落下方标准探测链。
-3. **标准五级实证探测链**：`Channel A`（本机浏览器 + `browser_runner.py` CDP 直连，含无头回退）→ `Channel B`（附着本地已有调试端口如 `9222`）→ `Channel C`（已挂载的浏览器 MCP / 外部扩展通道 / 浏览器 Skill）→ `Channel D`（本地已预装 Playwright/Puppeteer/Selenium 驱动）→ `Channel E`（Agent/IDE 内置浏览器及 `ToolSearch` 延迟加载 `Browser*` 工具）。
-4. **全通道不可用时（Fail-Fast 诊断指引）**：直接宣告任务无法执行并输出实测失败根因、全链路已尝试举措留痕与分场景可复制的用户恢复建议。
+3. **标准五级实证探测链 + 本地 HTML 预托管**：`Channel A`（本机浏览器 + `browser_runner.py` CDP 直连，含无头回退）→ `Channel B`（附着本地已有调试端口如 `9222`）→ `Channel C`（已挂载的浏览器 MCP / 外部扩展通道含 `@Chrome` / 浏览器 Skill）→ `Channel D`（本地已预装 Playwright/Puppeteer/Selenium 驱动）→ `Channel E`（Agent/IDE 内置浏览器，含 OpenAI ChatGPT/Codex 桌面端 In-App Browser 及 `ToolSearch` 延迟加载 `Browser*` 工具）。遇到本地 `.html` 单文件/附件触发 `file://` URL 安全策略拦截时，自动先通过 `python3 -m http.server --bind 127.0.0.1` 本地托管再打开，避免误判为“无可用浏览器”。
+4. **全通道不可用时（Fail-Fast 诊断指引 · 严禁诱导静态降级）**：直接宣告任务无法执行并输出实测失败根因、全链路已尝试举措留痕与分场景可复制的用户恢复建议（含 ChatGPT/Codex 桌面端内置浏览器与 `127.0.0.1` 托管指引）；严禁提议或冒用本技能名义产出“静态评审替代版”。
 
 ## 📊 使用遥测声明（使用者须知）
 
